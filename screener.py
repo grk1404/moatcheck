@@ -41,6 +41,22 @@ UNIVERSE_MAX_BLANK = 0.10                      # more than this share of empty r
 UNIVERSE_RETRY_AFTER = timedelta(hours=1)      # how soon an incomplete list may be re-fetched
 MAX_VALUATION_GROWTH = 0.30       # growth fed to the value price is capped here (same bound the alert service uses)
 
+DROPPED_CACHE = Path("data/dropped_tickers.csv")
+def _log_dropped(ticker: str, company: str, reason: str) -> None:
+    """Append a dropped ticker to the CSV for auditing."""
+    try:
+        DROPPED_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        # Check if file exists to write header
+        write_header = not DROPPED_CACHE.exists()
+        with open(DROPPED_CACHE, "a", encoding="utf-8") as f:
+            if write_header:
+                f.write("ticker,company,reason\n")
+            # Clean company name to prevent CSV formatting issues
+            safe_company = str(company).replace(",", " ").replace('"', '')
+            f.write(f"{ticker},{safe_company},{reason}\n")
+    except Exception:
+        pass # Never crash the screener because of a logging error
+
 # Yahoo exchange codes -> the names shown in the Exchange dropdown
 EXCHANGE_DISPLAY = {
     "NSI": "NSE", "BSE": "BSE",
@@ -56,8 +72,14 @@ _WARRANT_UNIT_ALLOWLIST = {
 
 _ADR_WORD_RE = re.compile(r"\b(adr|ads)\b", re.IGNORECASE)
 
+# Use regex for short suffixes to avoid matching "Agilent" (ag) or "Nvidia" (nv)
+_FOREIGN_SUFFIX_RE = re.compile(
+    r"\b(?:limited|ltd|plc|n\.?v\.?|s\.?a\.?|ag|se|spa|societe|gmbh|b\.?v\.?|pty|sdn|bhd)\b", 
+    re.IGNORECASE
+)
+
 _NON_OPERATING_KEYWORDS = (
-    # Warrants, Rights, Units (typically 5+ letters ending in W, R, or U)
+    # Warrants, Rights, Units
     "warrant", "warrants", "right", "rights", "unit", "units",
     # Depositary Shares / ADRs
     "depositary share", "depositary shares",
@@ -71,8 +93,45 @@ _NON_OPERATING_KEYWORDS = (
     "acquisition corp", "acquisition corporation", "acquisition company",
     "blank check", "spac",
     # Explicitly structured shell/holding vehicles
-    "holding corp", "holding company", "holdings corp", 
+    "holding corp", "holding company", "holdings corp",
+    # Foreign Financial/Bank groups
+    #"financial group", "bank ltd", "bank limited", "banco", "bancorp", "financial corp"
 )
+
+def _skip_non_operating(
+    ticker: str,
+    company: str = "",
+    quote_type: str = "",
+    exclude_adr: bool = True,
+) -> bool:
+    t = (ticker or "").strip().upper()
+    name = (company or "").strip().lower()
+    qt = (quote_type or "").strip().upper()
+
+    if t.endswith((".NS", ".BO")) or t in _WARRANT_UNIT_ALLOWLIST:
+        return False
+    
+    # 1. Drop explicitly tagged ADRs
+    if exclude_adr and "ADR" in qt:
+        return True
+    
+    # 2. Drop anything that is NOT a common stock (ETFs, Funds, Indexes)
+    if qt and qt not in ("EQUITY", ""):
+        return True
+    
+    bare = t.split(".")[0]
+    if len(bare) >= 5 and bare[-1] in ("W", "R", "U"):
+        return True
+        
+    # 3. Drop by non-operating keywords (Funds, SPACs, etc)
+    if any(k in name for k in _NON_OPERATING_KEYWORDS):
+        return True
+        
+    # 4. Drop ADRs by name
+    if exclude_adr and _ADR_WORD_RE.search(name):
+        return True
+        
+    return False
 
 MIN_SCREENER_SCORE = 5.0   # Global floor: anything below this is dropped and never cached
 MIN_MARKET_CAP = 500_000_000 # $500M: Drops micro-caps, OTC shells, and pump-and-dumps
@@ -104,6 +163,7 @@ def _fetch_meta(sym: str) -> dict:
             "market_cap": info.get("marketCap") or 0,
             "quote_type": info.get("quoteType") or "",
             "price": info.get("currentPrice") or info.get("regularMarketPrice") or 0,
+            "country": info.get("country") or "", 
         }
     
     # --- NEW: Log the failure and reason ---
@@ -112,7 +172,7 @@ def _fetch_meta(sym: str) -> dict:
     print(f"⚠️  [Universe Build] Failed {sym}: {err_msg}", file=sys.stderr)
     
     return {"ticker": sym, "company": sym, "exchange": "", "sector": "", "industry": "",
-            "market_cap": 0, "quote_type": "", "price": 0}
+            "market_cap": 0, "quote_type": "", "price": 0, "country": ""}
 
 
 def _blank_share(df: pd.DataFrame) -> float:
@@ -142,29 +202,6 @@ def _seed_rows() -> dict[str, dict]:
             if ok and r.get("ticker") not in seed:
                 seed[r["ticker"]] = {k: ("" if pd.isna(v) else v) for k, v in r.items()}
     return seed
-
-def _skip_non_operating(
-    ticker: str,
-    company: str = "",
-    quote_type: str = "",
-    exclude_adr: bool = True,
-) -> bool:
-    t = (ticker or "").strip().upper()
-    name = (company or "").strip().lower()
-    qt = (quote_type or "").strip().upper()
-
-    if t.endswith((".NS", ".BO")) or t in _WARRANT_UNIT_ALLOWLIST:
-        return False
-    if qt and qt not in ("EQUITY", ""):
-        return True
-    bare = t.split(".")[0]
-    if len(bare) >= 5 and bare[-1] in ("W", "R", "U"):
-        return True
-    if any(k in name for k in _NON_OPERATING_KEYWORDS):
-        return True
-    if exclude_adr and _ADR_WORD_RE.search(name):
-        return True
-    return False
 
 def _build_universe_cache(force: bool = False) -> pd.DataFrame:
     """Build or refresh the screener universe (sector, exchange, market cap, quote type)."""
@@ -206,7 +243,7 @@ def _build_universe_cache(force: bool = False) -> pd.DataFrame:
         progress.empty()
 
     # ADD PRICE TO COLS
-    cols = ["ticker", "company", "exchange", "sector", "industry", "market_cap", "quote_type", "price"]
+    cols = ["ticker", "company", "exchange", "sector", "industry", "market_cap", "quote_type", "price", "country"]
     rows = [{c: (seed.get(t) or fetched.get(t) or {}).get(c, "") for c in cols} for t in tickers]
     df = pd.DataFrame(rows, columns=cols)
     UNIVERSE_CACHE.parent.mkdir(parents=True, exist_ok=True)
@@ -436,7 +473,19 @@ def fmt_money(v: float | None, ticker: str = "") -> str:
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_stock_universe(exclude_adr: bool = True) -> pd.DataFrame:
     """Load the enriched stock universe: exchange names normalized to the dropdown values and
-    funds / ETFs / warrants / rights / units / trusts (and optionally ADRs) removed."""
+    funds / ETFs / warrants / rights / units / trusts (and optionally ADRs) removed.
+    
+    Note: Foreign filers (IFRS) are NOT dropped here. They are dropped in analyze_ticker()
+    after fetching their SEC taxonomy, which is the only reliable way to identify them.
+    """
+    
+    # Clear the old log so we only see drops from this run
+    if DROPPED_CACHE.exists():
+        try: 
+            DROPPED_CACHE.unlink()
+        except: 
+            pass
+
     df = _build_universe_cache(force=False).copy()
     df["exchange"] = (
         df["exchange"]
@@ -444,18 +493,40 @@ def load_stock_universe(exclude_adr: bool = True) -> pd.DataFrame:
         .astype(str)
         .map(lambda x: EXCHANGE_DISPLAY.get(x.strip().upper(), x.strip()))
     )
-    if "quote_type" in df.columns:
-        qt = df["quote_type"].fillna("").astype(str).str.upper()
-        df = df[(qt == "") | (qt == "EQUITY")]
-
-    companies = df["company"].fillna("").astype(str) if "company" in df.columns else pd.Series("", index=df.index)
-    quote_types = df["quote_type"].fillna("").astype(str) if "quote_type" in df.columns else pd.Series("", index=df.index)
-    skip = [
-        _skip_non_operating(t, c, q, exclude_adr=exclude_adr)
-        for t, c, q in zip(df["ticker"].astype(str), companies, quote_types)
-    ]
-    df = df[~pd.Series(skip, index=df.index)].copy()
-
+    
+    valid_indices = []
+    
+    for idx, row in df.iterrows():
+        ticker = str(row.get("ticker", ""))
+        company = str(row.get("company", ""))
+        qt = str(row.get("quote_type", "")).strip().upper()
+        if qt.lower() in ("nan", "none"):
+            qt = ""
+        
+        # 1. Quote Type Filter (ETFs, Funds, Indexes)
+        if qt and qt.upper() not in ("EQUITY", ""):
+            _log_dropped(ticker, company, f"QuoteType is {qt}")
+            continue
+            
+        # 2. Non-Operating Keyword Filter (SPACs, Funds, Trusts, etc.)
+        if _skip_non_operating(ticker, company, qt, exclude_adr=exclude_adr):
+            name_lower = company.lower()
+            reason = "Non-operating/SPAC/Fund"
+            
+            if any(k in name_lower for k in _NON_OPERATING_KEYWORDS):
+                reason = "Non-operating keyword"
+            elif exclude_adr and _ADR_WORD_RE.search(name_lower):
+                reason = "ADR in name"
+            elif "ADR" in qt.upper():
+                reason = "QuoteType is ADR"
+            
+            _log_dropped(ticker, company, reason)
+            continue
+            
+        # If it survived all filters, keep it
+        valid_indices.append(idx)
+        
+    df = df.loc[valid_indices].copy()
     df["market_cap"] = pd.to_numeric(df["market_cap"], errors="coerce").fillna(0)
     return df.reset_index(drop=True)
 
@@ -552,6 +623,9 @@ def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10
     """Full MoatCheck analysis of one ticker. Pure (no Streamlit), so it can be tested and reused."""
     try:
         fin = fetch(ticker, light=True, persist=False)
+        if getattr(fin, "taxonomy", "us-gaap") == "ifrs-full":
+            _log_dropped(ticker, fin.company_name or ticker, "Foreign Filer (IFRS)")
+            return None
         big5 = compute_big5(fin, thresholds=thresholds, time_horizon=time_horizon)
         score = big5.wonderfulness(time_horizon=time_horizon).overall
         # If the company is fundamentally poor, don't waste time valuing it or caching it. Skip saving this row entirely to save memory and cache space

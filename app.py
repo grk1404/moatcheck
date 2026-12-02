@@ -10,6 +10,7 @@ from screener import render_stock_screener
 from investments import render_my_investments
 from technical_indicators import TechnicalIndicatorAnalyzer
 from tqqq import render_tqqq_sqqq_signals
+from institutions  import render_institutional_activity
 
 warnings.filterwarnings('ignore')
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
@@ -947,7 +948,7 @@ def render_home():
     )
     st.markdown("---")
     
-    col1, col2, col3, col4 = st.columns(4)
+    col1, col2, col3, col4, col5 = st.columns(5)
     with col1:
         st.markdown("### 🔍 Stock Analyzer")
         st.markdown("Enter a ticker symbol to calculate the Big 5 Growth rates, intrinsic value, and Buffett-style health checks.  \nIdentify if it is a :green[Wonderful Company.] " \
@@ -964,6 +965,9 @@ def render_home():
     with col4:
         st.markdown("### 🚀 TQQQ and SQQQ Strategy")
         st.markdown("Leveraged ETF trading strategy using technical indicators to time entries and exits.  \nSignal Source: QQQ Nasdaq 100 Index, Trading Vehicle: TQQQ and SQQQ")
+    with col5:
+        st.markdown("### 🏛️ Institutional Activity")
+        st.markdown("Track what major hedge funds are buying and selling via SEC 13F filings.")
     
     st.info("Use the sidebar to navigate to a specific tool.")
 
@@ -987,6 +991,7 @@ def page_screener(): render_stock_screener()
 def page_technical(): render_technical_analysis()
 def page_tqqq(): render_tqqq_sqqq_signals()
 def page_investments(): render_my_investments()
+def page_institutions(): render_institutional_activity() 
 
 
 # --- Navigation ---
@@ -997,6 +1002,7 @@ pg = st.navigation([
     st.Page(page_technical, title="Technical Analysis", icon="📈"),
     st.Page(page_tqqq, title="TQQQ / SQQQ", icon="🚀"),
     st.Page(page_investments, title="My Investments", icon="💰"),
+    st.Page(page_institutions, title="Institutional Activity", icon="🏛️"),
 ])
 
 pg.run()
