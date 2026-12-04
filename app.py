@@ -942,13 +942,25 @@ def render_home():
         unsafe_allow_html=True,
     )
     st.markdown(
-        '<p style="text-align: center; font-size: 1.2rem; color: #9aa0a6;">'
-        'Separating Wonderful Businesses from the Merely Good.</p>',
+        '<div style="text-align: center; max-width: 800px; margin: 0 auto 2rem auto;">'
+            # Sub-heading (Larger)
+            '<p style="font-size: 1.4rem; color: #FAFAFA; font-weight: 500; margin-bottom: 0.5rem; line-height: 1.2;">'
+                'Separating Wonderful Businesses from the Merely Good.'
+            '</p>'
+            # Quote (Smaller, Italic)
+            '<p style="font-size: 1.05rem; color: #9aa0a6; font-style: italic; margin-top: 0; line-height: 1.5;">'
+                '"It\'s far better to buy a wonderful company at a fair price than a fair company at a wonderful price."'
+                '<br><span style="font-size: 0.9rem; font-weight: 600; color: #4CAF50;">— Warren Buffett</span>'
+            '</p>'
+        '</div>',
         unsafe_allow_html=True,
     )
+    
     st.markdown("---")
     
-    col1, col2, col3, col4, col5 = st.columns(5)
+        # --- ROW 1: 3 Columns ---
+    col1, col2, col3 = st.columns(3)
+    
     with col1:
         st.markdown("### 🔍 Stock Analyzer")
         st.markdown("Enter a ticker symbol to calculate the Big 5 Growth rates, intrinsic value, and Buffett-style health checks.  \nIdentify if it is a :green[Wonderful Company.] " \
@@ -962,15 +974,26 @@ def render_home():
         st.markdown("### 📈 Technical Analysis")
         st.markdown("Identify potential entry and exit points using moving averages, RSI, MACD, Volume Analysis, and Bollinger Bands." \
         "  \nEnhance your trading decisions with Comprehensive Technical Analysis.")
+    
+   
+    st.markdown("<br>", unsafe_allow_html=True)
+    st.markdown("<br>", unsafe_allow_html=True)
+    
+    # --- ROW 2: 3 Columns (Aligned) ---
+    col4, col5, col6 = st.columns(3)
+    
     with col4:
         st.markdown("### 🚀 TQQQ and SQQQ Strategy")
         st.markdown("Leveraged ETF trading strategy using technical indicators to time entries and exits.  \nSignal Source: QQQ Nasdaq 100 Index, Trading Vehicle: TQQQ and SQQQ")
     with col5:
         st.markdown("### 🏛️ Institutional Activity")
         st.markdown("Track what major hedge funds are buying and selling via SEC 13F filings.")
-    
+    with col6:
+        st.markdown("### 💰 My Investments")
+        st.markdown("Track your investments here by simply uploading your CSV from your broker.")   
     st.info("Use the sidebar to navigate to a specific tool.")
 
+    st.markdown("<br>", unsafe_allow_html=True)
     # --- ADD THIS FOOTER HERE ---
     st.markdown("""
         <div style="margin-top: 5rem; padding-top: 2rem; border-top: 1px solid rgba(255,255,255,0.1); 
@@ -990,8 +1013,8 @@ def page_analyzer(): render_analyzer()
 def page_screener(): render_stock_screener()
 def page_technical(): render_technical_analysis()
 def page_tqqq(): render_tqqq_sqqq_signals()
+def page_institutions(): render_institutional_activity()
 def page_investments(): render_my_investments()
-def page_institutions(): render_institutional_activity() 
 
 
 # --- Navigation ---
@@ -1001,8 +1024,8 @@ pg = st.navigation([
     st.Page(page_screener, title="Stock Screener", icon="🏦"),
     st.Page(page_technical, title="Technical Analysis", icon="📈"),
     st.Page(page_tqqq, title="TQQQ / SQQQ", icon="🚀"),
-    st.Page(page_investments, title="My Investments", icon="💰"),
     st.Page(page_institutions, title="Institutional Activity", icon="🏛️"),
+    st.Page(page_investments, title="My Investments", icon="💰"),
 ])
 
 pg.run()

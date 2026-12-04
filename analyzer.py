@@ -11,7 +11,7 @@ import warnings
 import logging
 from data_provider import get_ticker
 from investments import _metric_html, get_holding_tickers
-from moatcheck.valuation import get_model_growth, calculate_model_valuation, get_ui_growth_rate
+from moatcheck.valuation import get_ui_growth_rate, get_model_growth, calculate_intrinsic_value, eps_median_growth
 from moatcheck import (
     Big5Result, Financials, compute_big5, dcf_two_stage, debt_to_fcf, fetch, 
     graham_formula, graham_number, payback_time, peg_fair_value, peter_lynch_fair, value_price
@@ -19,6 +19,7 @@ from moatcheck import (
 from moatcheck.big5 import WINDOWS, PASS_THRESHOLD
 from moatcheck.fetcher import FetchError
 from moatcheck.intrinsic import MethodResult
+
 
 warnings.filterwarnings('ignore')
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
@@ -250,7 +251,7 @@ def render_analyzer() -> None:
     _eps_ttm = float(fin.eps.iloc[-1]) if not fin.eps.empty else None
 
     big5 = compute_big5(fin)
-    big5_eps_g = get_model_growth(fin, big5.eps.values)
+    big5_eps_g = eps_median_growth(big5.eps.values) #Lets use the MEDIAN growth of 3, 5, and 10-year values for Big 5 EPS
 
     _fg = getattr(fin, "analyst_forward_growth", None)
     if _fg is not None:
@@ -287,13 +288,18 @@ def render_analyzer() -> None:
     _MODEL_MODE = "Model (lower of Big 5 & analyst)"
     def _model_growth() -> float | None: return get_model_growth(fin, big5.eps.values)
 
+
     def _valuation_growth_rate_label(mode: str) -> str:
-        if mode == _MODEL_MODE: return f"Model: lower of Big 5 & analyst: {_fmt_pct(_model_growth()) if _model_growth() is not None else 'n/a'}"
-        if mode == "Value conservative": return f"Value conservative: {_fmt_pct(_moat_conservative_growth())}"
-        if mode == "Big 5 EPS growth": return f"Big 5 EPS growth: {_fmt_pct(big5_eps_g) if big5_eps_g is not None else 'n/a'}"
-        if mode == "Analyst 5Y growth": return f"Analyst 5Y growth: {_fmt_pct(fin.analyst_5yr_growth) if fin.analyst_5yr_growth is not None else 'n/a'}"
+        gap2 = "\u00A0" * 2
+        gap4 = "\u00A0" * 4
+        if mode == _MODEL_MODE: return f"Model: lower of Big 5 & Analyst:{gap2}{_fmt_pct(_model_growth()) if _model_growth() is not None else 'n/a'}{gap4}"
+        if mode == "Value conservative": return f"Value conservative:{gap2}{_fmt_pct(_moat_conservative_growth())}"
+        if mode == "Big 5 EPS growth": return f"Big 5 EPS growth (median 3,5,10 yrs):{gap2}{_fmt_pct(big5_eps_g) if big5_eps_g is not None else 'n/a'}{gap4}"
+        if mode == "Analyst 5Y growth": return f"Analyst 5Y growth:{gap2}{_fmt_pct(fin.analyst_5yr_growth) if fin.analyst_5yr_growth is not None else 'n/a'}"
         if mode == "Custom": return "Custom"
         return mode
+
+
 
     def _valuation_growth_mode_options() -> list[str]:
         options = [_MODEL_MODE] if _model_growth() is not None else []
@@ -315,7 +321,19 @@ def render_analyzer() -> None:
     val = st.session_state.get("valuation_growth_result")
     if val is None:
         calc_growth = get_ui_growth_rate(mode=selected_growth_mode, fin=fin, big5_eps_values=big5.eps.values, custom_pct=float(st.session_state.get("custom_growth_rate", 0) or 0))
-        val_res = calculate_model_valuation(current_eps=eps_for_valuation, fcf_ttm=float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None, shares_outstanding=fin.shares_outstanding, book_value_per_share=fin.book_value_per_share, dividend_yield=fin.dividend_yield, current_price=fin.current_price, growth_rate=calc_growth, historical_pe=fin.pe_ratio_ttm)
+        #st.write({"Selected mode": selected_growth_mode,"Actual growth passed to valuation": calc_growth,"Actual growth percentage": f"{calc_growth * 100:.6f}%" if calc_growth is not None else None,"Big5 EPS growth": big5_eps_g,"Model growth": _model_growth(),})
+        val_res = calculate_intrinsic_value(
+                    current_eps=eps_for_valuation,
+                    fcf_ttm=float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None,
+                    shares_outstanding=fin.shares_outstanding,
+                    book_value_per_share=fin.book_value_per_share,
+                    dividend_yield=fin.dividend_yield,
+                    current_price=fin.current_price,
+                    growth_rate=calc_growth,
+                    historical_pe=fin.pe_ratio_ttm,
+                    discount_rate=st.session_state.get("valuation_discount_rate", 0.15),
+                    mos=st.session_state.get("valuation_mos_pct", 50) / 100.0,
+                    valuation_method="model")
         if val_res["details"] and "Value Price" in val_res["details"]:
             val = val_res["details"]["Value Price"]
             st.session_state["valuation_growth_result"] = val
@@ -486,27 +504,99 @@ def render_analyzer() -> None:
     v1.metric("Value Price / Intrinsic Value", _fmt_money(val.value_price, fin.exchange, fin.ticker) if val else "n/a")
     if val:
         _src_label = {_MODEL_MODE: "model", "Value conservative": "conservative", "Custom": "custom", "Big 5 EPS growth": "Big 5 EPS", "Analyst 5Y growth": "analyst"}.get(st.session_state.get("valuation_calculated_mode"), val.growth_source)
-        v1.markdown(f'<div style="font-size:0.8rem; color:#9aa0a6; white-space:nowrap; overflow:visible;">Growth used: {val.growth_rate * 100:.1f}% ({_src_label})</div>', unsafe_allow_html=True)
+        v1.markdown(f'<div style="font-size:0.850rem; color:#ACE1AF; white-space:nowrap; overflow:visible;">Growth used: {val.growth_rate * 100:.1f}% ({_src_label})</div>', unsafe_allow_html=True)
     v2.metric("Margin of Safety (MOS) Buy Price", _fmt_money(val.mos_price, fin.exchange, fin.ticker) if val else "n/a")
     v3.metric("Current Price", _fmt_money(fin.current_price, fin.exchange, fin.ticker))
     _render_verdict_cell(v4, v_verdict, v_detail, v_color)
     _render_analyst_cell(v5, fin)
 
-    growth_group_col, button_col = st.columns([4, 1])
-    with growth_group_col:
-        st.markdown("<div style='font-size: 0.875rem; margin-bottom: 0.25rem;'>Growth source</div>", unsafe_allow_html=True)
-        col_radio, col_input, col_pct, col_btn, col_spacer = st.columns([2.1, 1.1, 0.2, 1.0, 1.8])
-        with col_radio: selected_growth_mode = st.radio("Growth source", options=mode_options, horizontal=True, format_func=_valuation_growth_rate_label, key="valuation_growth_mode", label_visibility="collapsed")
-        with col_input:
-            st.markdown("<style>[data-testid=\"stNumberInput\"] { width: 100% !important; }</style>", unsafe_allow_html=True)
-            st.markdown("<div style='height: 36px;'></div>", unsafe_allow_html=True)
-            st.number_input("Custom %", key="custom_growth_rate", min_value=1, max_value=100, step=1, format="%d", disabled=(selected_growth_mode != "Custom"), label_visibility="collapsed")
-        with col_pct: st.markdown("<div style='height: 44px;'></div><div style='font-size: 0.875rem; color: #9aa0a6;'>%</div>", unsafe_allow_html=True)
-        with col_btn:
-            st.markdown("<div style='height: 36px;'></div>", unsafe_allow_html=True)
-            revalue_button = st.button("RE-VALUATE", key="revaluate_btn", help="Recalculate with selected growth rate")
+    st.session_state.setdefault("valuation_discount_rate", 0.15)
+    st.session_state.setdefault("valuation_mos_pct", 50)
 
-    if revalue_button:
+    growth_group_col, _ = st.columns([4, 1])
+    with growth_group_col:
+        st.markdown("<div style='font-size: 0.900rem; margin-bottom: 0.25rem;'>Growth source - Try your own custom rate below and hit RE-VALUATE to apply it. If you choose custom, input your custom rate in the input field.</div><br>", unsafe_allow_html=True)
+
+        # Single Row: All radio options + Custom Input + % + Button
+        col_radio, col_input, col_pct, col_btn = st.columns(
+            [4.2, 1.1, 0.25, 1.2],
+            vertical_alignment="center"
+        )
+        st.markdown("""<style>div[role="radiogroup"] label p {font-size: 1.05rem !important;}</style>""", unsafe_allow_html=True)
+        with col_radio:
+            selected_growth_mode = st.radio(
+                "Growth source",
+                options=mode_options,
+                horizontal=True,
+                format_func=_valuation_growth_rate_label,
+                key="valuation_growth_mode",
+                label_visibility="collapsed",
+            )
+
+        with col_input:
+            st.number_input(
+                "Custom %",
+                key="custom_growth_rate",
+                min_value=1,
+                max_value=100,
+                step=1,
+                format="%d",
+                disabled=(selected_growth_mode != "Custom"),
+                label_visibility="collapsed",
+            )
+
+        with col_pct:
+            pct_color = "#A3B899" if selected_growth_mode == "Custom" else "#9aa0a6"
+            st.markdown(
+                f"<div style='font-size: 0.875rem; color: {pct_color};'>%</div>",
+                unsafe_allow_html=True,
+            )
+
+        with col_btn:
+            revalue_button = st.button(
+                "RE-VALUATE",
+                key="revaluate_btn",
+                help="Recalculate with selected growth rate, discount rate, and margin of safety",
+            )
+
+        selected_growth_mode = st.session_state.get("valuation_growth_mode", mode_options[0])
+
+        # Second Row inside Valuation controls: Discount rate + Margin of Safety slider
+        discount_options = [0.15, 0.10]
+        _prev_disc = st.session_state.get("valuation_discount_rate", 0.15)
+        if _prev_disc not in discount_options:
+            _prev_disc = 0.15
+
+        _prev_mos_pct = int(st.session_state.get("valuation_mos_pct", 50))
+
+        col_disc, col_mos, _ = st.columns([1.4, 2.6, 2.75], vertical_alignment="center")
+        with col_disc:
+            _DISCOUNT_LABELS = {
+                0.15: "15% (Rule #1)",
+                0.10: "10% (Buffett)",
+            }
+            selected_discount = st.selectbox(
+                "Discount rate",
+                options=discount_options,
+                index=discount_options.index(_prev_disc),
+                format_func=lambda r: _DISCOUNT_LABELS.get(r, f"{r * 100:.0f}%"),                
+                key="valuation_discount_select",
+            )
+        with col_mos:
+            selected_mos_pct = st.slider(
+                "Margin of Safety (%)",
+                min_value=10,
+                max_value=75,
+                value=_prev_mos_pct,
+                step=5,
+                key="valuation_mos_slider",
+            )
+
+        selected_mos = selected_mos_pct / 100.0
+
+    if revalue_button or selected_discount != _prev_disc or selected_mos_pct != _prev_mos_pct:
+        st.session_state["valuation_discount_rate"] = selected_discount
+        st.session_state["valuation_mos_pct"] = selected_mos_pct
         st.session_state["valuation_growth_result"] = None
         st.rerun()
 
@@ -599,9 +689,14 @@ def render_analyzer() -> None:
 
     _fcf_ttm_for_dcf = float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None
     _growth_for_intrinsic = big5_eps_g if big5_eps_g is not None else fin.analyst_5yr_growth
-
-    from moatcheck.valuation import calculate_median_valuation
-    val_res = calculate_median_valuation(current_eps=eps_for_valuation, fcf_ttm=_fcf_ttm_for_dcf, shares_outstanding=fin.shares_outstanding, book_value_per_share=fin.book_value_per_share, dividend_yield=fin.dividend_yield, current_price=fin.current_price, growth_rate=_growth_for_intrinsic, historical_pe=fin.pe_ratio_ttm, discount_rate=dcf_discount, terminal_growth=dcf_terminal, aaa_bond_yield=aaa_yield, mos=mos_pct)
+    
+    val_res = calculate_intrinsic_value(current_eps=eps_for_valuation,
+                                        fcf_ttm=_fcf_ttm_for_dcf, shares_outstanding=fin.shares_outstanding,
+                                        book_value_per_share=fin.book_value_per_share, dividend_yield=fin.dividend_yield,
+                                        current_price=fin.current_price, growth_rate=_growth_for_intrinsic,
+                                        historical_pe=fin.pe_ratio_ttm, discount_rate=dcf_discount,
+                                        terminal_growth=dcf_terminal, aaa_bond_yield=aaa_yield,
+                                        mos=mos_pct, valuation_method="median")
 
     if not val_res["details"]: st.info("No intrinsic-value methods computable.")
     else:

@@ -236,7 +236,14 @@ class EdgarData:
     currency: str = "USD"          # reporting currency detected from XBRL units
     taxonomy: str = "us-gaap"      # "us-gaap" or "ifrs-full"
     raw: dict = field(default_factory=dict)
-    split_note: str = ""           # non-empty when per-share history was split-adjusted
+    split_note: str = ""
+
+    # Financial data provenance
+    source_form: str = ""
+    source_url: str = ""
+    period_basis: str = "fiscal_year"
+    audit_status: str = "unknown"
+    source_notes: str = ""
 
 
 def _cache_read(path: Path, ttl: int) -> dict | None:
@@ -313,9 +320,47 @@ def _sec_get(url: str) -> dict:
     raise EdgarTransientError(f"SEC request failed after retries ({last}): {url}")
 
 
+def _sec_get_text(url: str) -> str:
+    """GET an SEC filing document using the shared rate limiter and retry policy."""
+    last = "no response"
+
+    for attempt in range(5):
+        _SEC_LIMITER.wait()
+
+        try:
+            r = requests.get(
+                url,
+                headers={
+                    "User-Agent": SEC_UA,
+                    "Accept": "text/html,application/xhtml+xml,text/plain,*/*",
+                },
+                timeout=60,
+            )
+        except requests.RequestException as e:
+            last = f"{type(e).__name__}: {str(e)[:120]}"
+            time.sleep(min(30.0, 2 ** attempt + random.random()))
+            continue
+
+        if r.status_code == 404:
+            raise EdgarError(f"SEC filing not found: {url}")
+
+        if r.status_code in (429, 500, 502, 503, 504):
+            last = f"HTTP {r.status_code}"
+            ra = r.headers.get("Retry-After", "")
+            time.sleep(
+                min(60.0, float(ra) if ra.isdigit()
+                    else 2 ** attempt + random.random())
+            )
+            continue
+
+        r.raise_for_status()
+        return r.text
+
+    raise EdgarTransientError(
+        f"SEC filing request failed after retries ({last}): {url}"
+    )
+
 _TICKER_MAP: dict[str, dict] | None = None
-
-
 def _load_ticker_map() -> dict[str, dict]:
     """Ticker -> {cik, name} lookup. Cached in-memory and on disk."""
     global _TICKER_MAP
@@ -457,10 +502,8 @@ def _series_and_filed(
                 unit_key = key
                 break
         if unit_key is None:
-            unit_key = next(iter(units.keys()), None)
-        if unit_key is None:
             continue
-
+        
         for entry in units[unit_key]:
             fp = entry.get("fp")
             if fp and fp != "FY":
@@ -506,6 +549,97 @@ def _series_and_filed(
 def _series_for_concepts(*args, **kwargs) -> pd.Series:
     return _series_and_filed(*args, **kwargs)[0]
 
+def _detect_reporting_currency(
+    taxonomy: dict,
+    concepts: dict[str, list[str]],
+    form_prefixes: tuple[str, ...],
+) -> str | None:
+    """
+    Detect the reporting currency using annual facts from monetary concepts.
+    Prioritizes revenue concepts, then other monetary concepts.
+    """
+
+    from collections import Counter
+
+    monetary_keys = [
+        "revenue",
+        "net_income",
+        "equity",
+        "long_term_debt",
+        "ocf",
+        "capex",
+        "ebit",
+        "tax_provision",
+        "pretax_income",
+    ]
+
+    counts = Counter()
+    latest_filed = {}
+
+    for key in monetary_keys:
+        for concept in concepts.get(key, []):
+            node = taxonomy.get(concept, {})
+
+            for unit, entries in node.get("units", {}).items():
+
+                # Only three-letter currency units.
+                if not (
+                    len(unit) == 3
+                    and unit.isalpha()
+                    and unit.isupper()
+                ):
+                    continue
+
+                for entry in entries:
+                    form = str(entry.get("form", ""))
+
+                    if not any(
+                        form.startswith(prefix)
+                        for prefix in form_prefixes
+                    ):
+                        continue
+
+                    if entry.get("fp") not in (None, "FY"):
+                        continue
+
+                    end = entry.get("end")
+                    if not end:
+                        continue
+
+                    start = entry.get("start")
+
+                    # Duration facts must represent a full fiscal year.
+                    if start:
+                        try:
+                            days = (
+                                date.fromisoformat(end)
+                                - date.fromisoformat(start)
+                            ).days
+                        except ValueError:
+                            continue
+
+                        if not 340 <= days <= 380:
+                            continue
+
+                    filed = entry.get("filed", "")
+
+                    counts[unit] += 1
+
+                    if filed > latest_filed.get(unit, ""):
+                        latest_filed[unit] = filed
+
+    if not counts:
+        return None
+
+    # Most frequently reported currency wins.
+    # Latest filing breaks ties.
+    return max(
+        counts,
+        key=lambda unit: (
+            counts[unit],
+            latest_filed.get(unit, ""),
+        ),
+    )
 
 def fetch_edgar(ticker: str, persist: bool = True, adjust_splits: bool = True) -> EdgarData:
     """Pull annual facts (10-K US GAAP or 20-F IFRS) for a ticker from SEC EDGAR."""
@@ -526,49 +660,53 @@ def fetch_edgar(ticker: str, persist: bool = True, adjust_splits: bool = True) -
 
     if gaap:
         taxonomy, concepts = gaap, CONCEPTS
-        form_prefixes = ("10-K",)
-        unit_priority = ("USD", "USD/shares", "shares", "pure")
+        form_prefixes = ("10-K", "20-F", "40-F")
         taxonomy_name = "us-gaap"
     elif ifrs:
         taxonomy, concepts = ifrs, IFRS_CONCEPTS
-        form_prefixes = ("20-F",)
-        unit_priority = (
-            "EUR", "USD", "GBP", "JPY", "CHF", "CAD",
-            "EUR/shares", "USD/shares", "GBP/shares", "JPY/shares", "CHF/shares",
-            "shares", "pure",
-        )
+        form_prefixes = ("20-F", "40-F")
         taxonomy_name = "ifrs-full"
     else:
         raise EdgarError(
             f"CIK {cik} has neither us-gaap nor ifrs-full facts."
         )
 
-    # Detect the reporting currency from the first unit key we find in the
-    # taxonomy. For US GAAP filers this is "USD". For IFRS filers it's the
-    # home currency (EUR for Ferrari, JPY for Toyota, GBP for Shell, etc.).
-    _currency = "USD" if taxonomy_name == "us-gaap" else None
-    for _node in taxonomy.values():
-        _units = (_node or {}).get("units") or {}
-        for _k in _units:
-            if len(_k) == 3 and _k.isalpha() and _k.isupper():
-                _currency = _k
-                break
-        if _currency:
-            break
+    # Detect reporting currency for both US-GAAP and IFRS.
+    # US-GAAP does not necessarily mean USD for foreign filers.
+    _currency = _detect_reporting_currency(
+        taxonomy,
+        concepts,
+        form_prefixes,
+    )
+    # Fallback for cases where no annual monetary facts are available.
     _currency = _currency or "USD"
+
+    def _unit_priority(key: str) -> tuple[str, ...]:
+
+        if key == "eps":
+            return (f"{_currency}/shares",)
+
+        if key == "shares":
+            return ("shares",)
+
+        return (_currency,)
+
 
     def _series(key: str) -> pd.Series:
         return _series_for_concepts(
-            taxonomy, concepts[key],
+            taxonomy,
+            concepts[key],
             form_prefixes=form_prefixes,
-            unit_priority=unit_priority,
+            unit_priority=_unit_priority(key),
         )
+
 
     def _series_f(key: str):
         return _series_and_filed(
-            taxonomy, concepts[key],
+            taxonomy,
+            concepts[key],
             form_prefixes=form_prefixes,
-            unit_priority=unit_priority,
+            unit_priority=_unit_priority(key),
         )
 
     revenue = _series("revenue")
@@ -649,4 +787,406 @@ def fetch_edgar(ticker: str, persist: bool = True, adjust_splits: bool = True) -
         currency=_currency,
         taxonomy=taxonomy_name,
         split_note=split_note,
+    )
+
+
+def fetch_ipo_financials(ticker: str) -> EdgarData:
+    """
+    Extract annual financial statements from an IPO prospectus.
+
+    Currently supported:
+        ANT - Anthropic, PBC
+
+    Source:
+        SEC Form 424B4 prospectus.
+
+    Monetary values in the prospectus are USD millions.
+    Only audited annual periods are included. Interim periods are excluded.
+    """
+
+    import re
+    from bs4 import BeautifulSoup
+
+    ticker = ticker.strip().upper()
+
+    # Keep this initial implementation deliberately limited to ANT.
+    filings = {
+        "ANT": {
+            "cik": "0002130357",
+            "company_name": "Anthropic, PBC",
+            "url": (
+                "https://www.sec.gov/Archives/edgar/data/2130357/"
+                "000162828026074944/anthropicpbc-424b4.htm"
+            ),
+            "accession": "0001628280-26-074944",
+        }
+    }
+
+    if ticker not in filings:
+        raise EdgarError(
+            f"No IPO prospectus extractor configured for {ticker}."
+        )
+
+    filing = filings[ticker]
+
+    # ---------------------------------------------------------
+    # Download and parse prospectus
+    # ---------------------------------------------------------
+
+    html = _sec_get_text(filing["url"])
+    soup = BeautifulSoup(html, "html.parser")
+    tables = soup.find_all("table")
+
+    if not tables:
+        raise EdgarError(
+            f"No financial statement tables found for {ticker}."
+        )
+
+    # ---------------------------------------------------------
+    # Helpers
+    # ---------------------------------------------------------
+
+    def normalize(text: str) -> str:
+        text = text.replace("\xa0", " ")
+        text = text.replace("\u2019", "'")
+        text = re.sub(r"\s+", " ", text)
+        return text.strip().lower()
+
+    def row_cells(row):
+        return [
+            " ".join(cell.stripped_strings).replace("\xa0", " ").strip()
+            for cell in row.find_all(["th", "td"])
+        ]
+
+    def row_values(row):
+        """
+        Extract numeric values from the data cells of a statement row.
+
+        Explicit dashes are treated as reported zero.
+        Empty cells are ignored.
+        """
+
+        values = []
+
+        for cell in row_cells(row)[1:]:
+            cell = cell.strip()
+
+            if not cell:
+                continue
+
+            # An explicit dash in a financial statement represents zero.
+            if cell in {"—", "–", "-", "−"}:
+                values.append(0.0)
+                continue
+
+            match = re.search(
+                r"\(?\s*-?\s*\$?\s*\d[\d,]*(?:\.\d+)?\s*\)?",
+                cell,
+            )
+
+            if not match:
+                continue
+
+            number = match.group(0)
+            negative = number.startswith("(") and number.endswith(")")
+
+            number = (
+                number.replace("$", "")
+                .replace(",", "")
+                .replace("(", "")
+                .replace(")", "")
+                .replace(" ", "")
+            )
+
+            value = float(number)
+
+            if negative:
+                value = -abs(value)
+
+            values.append(value)
+
+        return values
+
+    def find_row(label: str):
+        """
+        Find a statement row by its first cell's label.
+        """
+
+        target = normalize(label)
+
+        for table in tables:
+            for row in table.find_all("tr"):
+                cells = row_cells(row)
+
+                if not cells:
+                    continue
+
+                first_cell = normalize(cells[0])
+
+                if first_cell == target:
+                    return row
+
+        raise EdgarError(
+            f"Required IPO financial statement row not found: {label}"
+        )
+
+    def series_from_row(label: str, years: list[int]) -> pd.Series:
+        row = find_row(label)
+        values = row_values(row)
+
+        if len(values) < len(years):
+            raise EdgarError(
+                f"{ticker}: {label} has {len(values)} values; "
+                f"expected at least {len(years)}."
+            )
+
+        # The first values correspond to the annual periods.
+        # Subsequent values in the prospectus are interim periods.
+        values = values[:len(years)]
+
+        return pd.Series(
+            dict(zip(years, values)),
+            dtype=float,
+        ).sort_index()
+
+    
+    def find_balance_sheet_table():
+        """Find the consolidated balance sheet containing the key totals."""
+
+        for table in tables:
+            text = normalize(table.get_text(" ", strip=True))
+
+            if (
+                "total assets" in text
+                and "total liabilities" in text
+                and "total stockholders' deficit" in text
+            ):
+                return table
+
+        raise EdgarError(
+            f"{ticker}: consolidated balance sheet not found."
+        )
+
+    balance_table = find_balance_sheet_table()
+
+    def balance_series(label: str) -> pd.Series:
+        """Extract December year-end values from the balance sheet only."""
+
+        target = normalize(label)
+
+        for row in balance_table.find_all("tr"):
+            cells = row_cells(row)
+
+            if cells and normalize(cells[0]) == target:
+                values = row_values(row)
+
+                if len(values) < 2:
+                    break
+
+                return pd.Series(
+                    {2024: values[0], 2025: values[1]},
+                    dtype=float,
+                )
+
+        raise EdgarError(
+            f"{ticker}: balance sheet row not found: {label}"
+        )
+
+
+    # ---------------------------------------------------------
+    # Annual income statement: 2023, 2024, 2025
+    # ---------------------------------------------------------
+
+    annual_years = [2023, 2024, 2025]
+
+    revenue = series_from_row("Revenue", annual_years) * 1_000_000
+
+    net_income = (
+        series_from_row("Net loss (2)", annual_years)
+        * 1_000_000
+    )
+
+    # EPS is already expressed in dollars per share.
+    eps = series_from_row(
+        "Net loss per share attributable to common stockholders, basic and diluted",
+        annual_years,
+    )
+
+    # Shares are actual shares, not millions.
+    shares = series_from_row(
+        "Weighted-average number of shares outstanding, basic and diluted",
+        annual_years,
+    )
+
+    ebit = (
+        series_from_row("Operating loss", annual_years)
+        * 1_000_000
+    )
+
+    tax_provision = (
+        series_from_row("Provision for income taxes", annual_years)
+        * 1_000_000
+    )
+
+    pretax_income = (
+        series_from_row(
+            "Loss before provision for income taxes",
+            annual_years,
+        )
+        * 1_000_000
+    )
+
+    # Match the existing EDGAR tax-rate convention.
+    aligned_tax = pd.concat(
+        [tax_provision, pretax_income],
+        axis=1,
+        join="inner",
+    )
+    aligned_tax.columns = ["tax", "pretax"]
+    aligned_tax = aligned_tax[aligned_tax["pretax"] != 0]
+
+    tax_rate = (
+        aligned_tax["tax"] / aligned_tax["pretax"]
+    ).clip(lower=0, upper=0.5)
+
+    # ---------------------------------------------------------
+    # Balance sheet: audited December 2024 and December 2025
+    # ---------------------------------------------------------
+
+    equity = (
+        balance_series("Total stockholders' deficit")
+        * 1_000_000
+    )
+
+    long_term_debt = (
+        balance_series("Convertible notes payable")
+        * 1_000_000
+    )
+
+    # Preserve negative BVPS. Do not replace negative values with zero.
+    aligned_bvps = pd.concat(
+        [equity, shares],
+        axis=1,
+        join="inner",
+    )
+    aligned_bvps.columns = ["equity", "shares"]
+    aligned_bvps = aligned_bvps[aligned_bvps["shares"] > 0]
+
+    bvps = aligned_bvps["equity"] / aligned_bvps["shares"]
+
+    # ---------------------------------------------------------
+    # Cash flow statement: annual 2023, 2024, 2025
+    # ---------------------------------------------------------
+
+    ocf = (
+        series_from_row(
+            "Net cash provided by (used in) operating activities",
+            annual_years,
+        )
+        * 1_000_000
+    )
+
+    capex = (
+        series_from_row(
+            "Purchases of property and equipment",
+            annual_years,
+        )
+        * 1_000_000
+    )
+
+    # Match the existing EDGAR FCF convention.
+    aligned_fcf = pd.concat(
+        [ocf, capex],
+        axis=1,
+        join="inner",
+    )
+    aligned_fcf.columns = ["ocf", "capex"]
+
+    fcf = aligned_fcf["ocf"] - aligned_fcf["capex"].abs()
+
+    # ---------------------------------------------------------
+    # Validation
+    # ---------------------------------------------------------
+
+    required_series = {
+        "revenue": revenue,
+        "net_income": net_income,
+        "eps": eps,
+        "shares": shares,
+        "equity": equity,
+        "long_term_debt": long_term_debt,
+        "ocf": ocf,
+        "capex": capex,
+        "ebit": ebit,
+    }
+
+    for name, series in required_series.items():
+        if series.empty:
+            raise EdgarError(
+                f"{ticker}: required financial series '{name}' is empty."
+            )
+
+        if not np.isfinite(series.to_numpy(dtype=float)).all():
+            raise EdgarError(
+                f"{ticker}: invalid numeric values in '{name}'."
+            )
+
+    if len(revenue) != 3 or list(revenue.index) != annual_years:
+        raise EdgarError(
+            f"{ticker}: annual revenue periods failed validation."
+        )
+
+    # Check that reported EPS and net income / shares are reasonably
+    # consistent. Small differences can arise from rounding.
+    calculated_eps = net_income / shares
+    eps_difference = (calculated_eps - eps).abs()
+
+    if (eps_difference > 0.02).any():
+        raise EdgarError(
+            f"{ticker}: reported EPS does not reconcile with "
+            "net income and weighted-average shares."
+        )
+
+    # ---------------------------------------------------------
+    # Return existing EdgarData structure
+    # ---------------------------------------------------------
+
+    return EdgarData(
+        ticker=ticker,
+        cik=filing["cik"],
+        entity_name=filing["company_name"],
+        revenue=revenue,
+        net_income=net_income,
+        eps=eps,
+        shares=shares,
+        equity=equity,
+        bvps=bvps,
+        long_term_debt=long_term_debt,
+        ocf=ocf,
+        capex=capex,
+        fcf=fcf,
+        ebit=ebit,
+        tax_rate=tax_rate,
+        years_available=len(revenue),
+        currency="USD",
+        taxonomy="us-gaap",
+        raw={
+            "source": "SEC Form 424B4",
+            "source_url": filing["url"],
+            "accession": filing["accession"],
+            "period_basis": "audited_fiscal_year",
+            "annual_years": annual_years,
+            "balance_sheet_years": [2024, 2025],
+            "monetary_units_in_source": "USD millions",
+            "monetary_conversion_factor": 1_000_000,
+            "audit_status": "audited_annual_statements",
+            "source_notes": (
+                "Extracted from SEC IPO prospectus. "
+                "Nine-month interim periods excluded. "
+                "Equity represents total stockholders' deficit. "
+                "Debt represents convertible notes payable. "
+                "Capex includes purchases of property and equipment; "
+                "leased asset prepayments excluded."
+            ),
+        },
     )

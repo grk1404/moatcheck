@@ -767,6 +767,7 @@ def _build_signals(df: pd.DataFrame) -> dict:
                 current_price=fin.current_price,
                 growth_rate=growth,
                 historical_pe=fin.pe_ratio_ttm,
+                valuation_method="median"
             )
             
             intrinsic = val_res["intrinsic_value"]

@@ -14,7 +14,8 @@ import streamlit as st
 from data_provider import get_ticker
 from datetime import datetime, timedelta
 
-from moatcheck import compute_big5, fetch, value_price
+from moatcheck import compute_big5, fetch
+from moatcheck.valuation import get_model_growth, calculate_intrinsic_value
 from moatcheck.big5 import resolve_thresholds
 from moatcheck.edgar import EdgarTransientError
 from moatcheck.fetcher import FetchError
@@ -39,7 +40,7 @@ UNIVERSE_CACHE_TTL = timedelta(days=7)
 UNIVERSE_WORKERS = 4
 UNIVERSE_MAX_BLANK = 0.10                      # more than this share of empty rows = incomplete list
 UNIVERSE_RETRY_AFTER = timedelta(hours=1)      # how soon an incomplete list may be re-fetched
-MAX_VALUATION_GROWTH = 0.30       # growth fed to the value price is capped here (same bound the alert service uses)
+
 
 DROPPED_CACHE = Path("data/dropped_tickers.csv")
 def _log_dropped(ticker: str, company: str, reason: str) -> None:
@@ -72,30 +73,26 @@ _WARRANT_UNIT_ALLOWLIST = {
 
 _ADR_WORD_RE = re.compile(r"\b(adr|ads)\b", re.IGNORECASE)
 
-# Use regex for short suffixes to avoid matching "Agilent" (ag) or "Nvidia" (nv)
-_FOREIGN_SUFFIX_RE = re.compile(
-    r"\b(?:limited|ltd|plc|n\.?v\.?|s\.?a\.?|ag|se|spa|societe|gmbh|b\.?v\.?|pty|sdn|bhd)\b", 
-    re.IGNORECASE
-)
-
 _NON_OPERATING_KEYWORDS = (
     # Warrants, Rights, Units
-    "warrant", "warrants", "right", "rights", "unit", "units",
+    "warrant", "warrants", "rights offering", "subscription right",
     # Depositary Shares / ADRs
-    "depositary share", "depositary shares",
-    "depositary receipt", "depositary receipts",
-    "american depositary",
+    "depositary share", "depositary shares", "depositary receipt", "depositary receipts", "american depositary",
     # Preferreds
     "preferred stock", "preferred share",
     # Funds, Trusts, ETFs
-    "fund", "trust", "etf", "etn",
+    "closed-end fund", "income fund", "bond fund", "municipal fund",
     # SPACs (Blank Check)
-    "acquisition corp", "acquisition corporation", "acquisition company",
-    "blank check", "spac",
+    "acquisition corp", "acquisition corporation", "acquisition company", "blank check",
     # Explicitly structured shell/holding vehicles
-    "holding corp", "holding company", "holdings corp",
+    #"holding corp", "holding company", "holdings corp",
     # Foreign Financial/Bank groups
     #"financial group", "bank ltd", "bank limited", "banco", "bancorp", "financial corp"
+)
+
+_NON_OPERATING_WORD_RE = re.compile(
+    r"\b(?:etf|etns?|spac|adr|ads|rights?|units?|funds?)\b",
+    re.IGNORECASE,
 )
 
 def _skip_non_operating(
@@ -108,27 +105,26 @@ def _skip_non_operating(
     name = (company or "").strip().lower()
     qt = (quote_type or "").strip().upper()
 
+    # 1. Indian tickers are always kept (if they made it this far)
     if t.endswith((".NS", ".BO")) or t in _WARRANT_UNIT_ALLOWLIST:
         return False
     
-    # 1. Drop explicitly tagged ADRs
+    # 2.Drop  Explicitly tagged ADRs
     if exclude_adr and "ADR" in qt:
         return True
     
-    # 2. Drop anything that is NOT a common stock (ETFs, Funds, Indexes)
+     # 3. Drop anything that is NOT a common stock (ETFs, Funds, Indexes) Note: if qt is empty (Yahoo failed), we keep it and let the taxonomy check decide.
     if qt and qt not in ("EQUITY", ""):
-        return True
-    
-    bare = t.split(".")[0]
-    if len(bare) >= 5 and bare[-1] in ("W", "R", "U"):
-        return True
+        return True    
         
-    # 3. Drop by non-operating keywords (Funds, SPACs, etc)
+    # 4. Drop by non-operating keywords (Funds, SPACs, etc)
     if any(k in name for k in _NON_OPERATING_KEYWORDS):
         return True
-        
-    # 4. Drop ADRs by name
-    if exclude_adr and _ADR_WORD_RE.search(name):
+    match = _NON_OPERATING_WORD_RE.search(name)
+    if match:
+        word = match.group(0).lower()
+        if word in ("adr", "ads"):
+            return exclude_adr
         return True
         
     return False
@@ -499,6 +495,8 @@ def load_stock_universe(exclude_adr: bool = True) -> pd.DataFrame:
     for idx, row in df.iterrows():
         ticker = str(row.get("ticker", ""))
         company = str(row.get("company", ""))
+
+        # FIX: Treat NaN/None quote types as empty strings
         qt = str(row.get("quote_type", "")).strip().upper()
         if qt.lower() in ("nan", "none"):
             qt = ""
@@ -601,33 +599,18 @@ def _error_row(ticker: str, err: Exception, transient: bool) -> ScreenerRow:
         transient=transient,
     )
 
-    # Old Code below commented out. 
-    # company, price, cap, exch, sector, industry, pe = ticker, None, None, None, None, None, None
-    # try:
-    #     info = get_ticker(ticker).info or {}
-    #     company = info.get("longName") or info.get("shortName") or ticker
-    #     price = info.get("currentPrice") or info.get("regularMarketPrice")
-    #     cap = info.get("marketCap")
-    #     exch = EXCHANGE_DISPLAY.get(str(info.get("exchange", "")).upper(), info.get("exchange"))
-    #     sector, industry, pe = info.get("sector"), info.get("industry"), info.get("trailingPE")
-    # except Exception:
-    #     pass
-    # return ScreenerRow(
-    #     company=company, ticker=ticker, score=None, stock_price=price, value_price=None,
-    #     mos_price=None, verdict="Retry" if transient else "Error", pe_ratio=pe, exchange=exch,
-    #     sector=sector, industry=industry, market_cap=cap, error=str(err)[:300], transient=transient,
-    # )
-
-
-def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10y") -> ScreenerRow:
+def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10y", discount_rate: float = 0.15, mos: float = 0.5,) -> ScreenerRow:
     """Full MoatCheck analysis of one ticker. Pure (no Streamlit), so it can be tested and reused."""
     try:
-        fin = fetch(ticker, light=True, persist=False)
+        fin = fetch(ticker, light=False, persist=False)
+         # Drop foreign filers (20-F filers using IFRS)
         if getattr(fin, "taxonomy", "us-gaap") == "ifrs-full":
             _log_dropped(ticker, fin.company_name or ticker, "Foreign Filer (IFRS)")
             return None
+        
         big5 = compute_big5(fin, thresholds=thresholds, time_horizon=time_horizon)
         score = big5.wonderfulness(time_horizon=time_horizon).overall
+        
         # If the company is fundamentally poor, don't waste time valuing it or caching it. Skip saving this row entirely to save memory and cache space
         if score < MIN_SCREENER_SCORE:
             return None  
@@ -638,25 +621,58 @@ def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10
         if historical_pe is not None and (historical_pe <= 0 or historical_pe > 200):
             historical_pe = None
 
-        def _clamp(g):
-            return None if g is None else min(g, MAX_VALUATION_GROWTH)
+        # 1. Use the central helper to determine the Model growth rate
+        _growth_rate = get_model_growth(fin, big5.eps.values)
+        print(f"DEBUG: {ticker} growth rate = {_growth_rate}, time_horizon = {time_horizon}")
 
-        val = value_price(
+        # 2. Call the central router
+        res = calculate_intrinsic_value(
             current_eps=current_eps,
-            big5_eps_growth=_clamp(big5_eps_growth(big5)),
-            #analyst_growth=_clamp(fin.analyst_5yr_growth),
-            analyst_growth=None,  # <--- Ignore the analyst, rely on 10-year historical Big 5
+            fcf_ttm=float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None,
+            shares_outstanding=fin.shares_outstanding,
+            book_value_per_share=fin.book_value_per_share,
+            dividend_yield=fin.dividend_yield,
+            current_price=fin.current_price,
+            growth_rate=_growth_rate,
+            valuation_method="model",   # <--- This is the strategy switch
+            discount_rate=discount_rate,
+            mos=mos,
             historical_pe=historical_pe,
         )
-        value_price_val = val.value_price if val else None
-        mos_price_val = val.mos_price if val else None
 
-        # An intrinsic value more than 5x the market price is almost always bad input data.
+        # 3. Extract the values directly from the returned dict
+        value_price_val = res.get("intrinsic_value")
+        mos_price_val = res.get("mos_price")
+        
+        # Fallback just in case a route doesn't return mos_price
+        if mos_price_val is None and value_price_val:
+            mos_price_val = value_price_val * (1 - mos)
+        # Get the actual growth rate used from the "Value Price" object
+        _details = res.get("details", {})
+        _val_obj = _details.get("Value Price")
+        _g_used = _val_obj.growth_rate if _val_obj else _growth_rate
+        
+        _g_txt = f"g={_g_used * 100:.1f}%" if _g_used is not None else "g=n/a"
+
+        # --- NEW: Capture why valuation failed ---
+        _val_error = None
+        if value_price_val is None:
+            if current_eps is None or current_eps <= 0:
+                _val_error = "Negative or missing EPS"
+            elif big5_eps_growth(big5) is None:
+                _val_error = "Missing Big 5 Growth"
+            else:
+                _val_error = "DCF model returned None"
+
+        # An intrinsic value more than 25x the market price is almost always bad input data.
         if value_price_val is not None and fin.current_price and fin.current_price > 0:
-            if value_price_val / fin.current_price > 5:
+            if value_price_val / fin.current_price > 25:
                 value_price_val = None
                 mos_price_val = None
+                _val_error = "Intrinsic value > 25x the market price is almost always bad input data - anyway confirm manually."
         verdict = verdict_price(fin.current_price, mos_price_val, value_price_val)
+        
+        final_error = f"{_val_error} | {_g_txt}" if _val_error else _g_txt
 
         exch = fin.exchange
         t_up = ticker.upper()
@@ -680,7 +696,7 @@ def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10
             sector=fin.company_sector or None,
             industry=fin.company_industry or None,
             market_cap=fin.market_cap,
-            error=None,
+            error=final_error,
             big5_values=_big5_values(big5),
         )
     except EdgarTransientError as e:
@@ -704,9 +720,9 @@ def _worker_init(sec_rate: float) -> None:
     set_sec_rate(sec_rate)  
 
 
-def _analyze_chunk(tickers: list[str], thresholds: dict | None, threads: int, time_horizon: str = "10y") -> list[ScreenerRow]:
+def _analyze_chunk(tickers: list[str], thresholds: dict | None, threads: int, time_horizon: str = "10y", discount_rate: float = 0.15, mos: float = 0.5,) -> list[ScreenerRow]:
     with ThreadPoolExecutor(max_workers=max(1, threads)) as ex:
-        return list(ex.map(lambda t: analyze_ticker(t, thresholds, time_horizon=time_horizon), tickers))
+        return list(ex.map(lambda t: analyze_ticker(t, thresholds, time_horizon=time_horizon,discount_rate=discount_rate, mos=mos,), tickers))
 
 
 def deep_analyze_ticker(ticker: str, thresholds_tuple: tuple) -> ScreenerRow:
@@ -772,6 +788,8 @@ def deep_analyze_batch(
     show_live: bool = True,
     thresholds: dict | None = None,
     time_horizon: str = "10y",
+    discount_rate: float = 0.15,
+    mos: float = 0.5,
 ) -> list[ScreenerRow]:
     """Analyze tickers in parallel with live results, periodic saves and one retry pass for
     transient failures. Cached rows are reused only if their thresholds and version match."""
@@ -864,7 +882,7 @@ def deep_analyze_batch(
     def _run_threads(batch: list[str], workers: int, label: str, out: list) -> None:
         nonlocal processed_count
         with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
-            futs = {executor.submit(analyze_ticker, t, thresholds, time_horizon=time_horizon): t for t in batch}
+            futs = {executor.submit(analyze_ticker, t, thresholds, time_horizon=time_horizon, discount_rate=discount_rate, mos=mos,): t for t in batch}
             for fut in as_completed(futs):
                 t = futs[fut]
                 try:
@@ -889,7 +907,7 @@ def deep_analyze_batch(
         threads = max(2, -(-workers // procs))
         chunks = [batch[i:i + 12] for i in range(0, len(batch), 12)]
         with ProcessPoolExecutor(max_workers=procs, initializer=_worker_init, initargs=(8 / procs,)) as ex:
-            futs = [ex.submit(_analyze_chunk, c, thresholds, threads, time_horizon) for c in chunks]
+            futs = [ex.submit(_analyze_chunk, c, thresholds, threads, time_horizon,discount_rate, mos,) for c in chunks]
             for fut in as_completed(futs):
                 for row in fut.result():
                     if row is not None:
@@ -1081,6 +1099,8 @@ def _init_settings_state(meta: dict) -> None:
     ss.setdefault("scr_workers", DEFAULT_MAX_WORKERS)
     ss.setdefault("scr_live", True)
     ss.setdefault("scr_force", False)
+    ss.setdefault("scr_discount_rate", 0.15)
+    ss.setdefault("scr_mos_pct", 50)
     # If the saved state has an old default (like 50), force it to update to the new default
     for key, default in _THRESHOLD_DEFAULTS.items():
         try:
@@ -1176,7 +1196,10 @@ def _run_screen(thresholds: dict) -> tuple[list[ScreenerRow], dict] | None:
 
     st.info(f"📊 Screening **{len(tickers):,}** stocks that match your company filters.")
     horizon = st.session_state.get("scr_time_horizon", "10y")
-    results = deep_analyze_batch(tickers, int(ss["scr_workers"]), bool(ss["scr_live"]), thresholds=thresholds, time_horizon=horizon,)
+    discount_rate = float(ss.get("scr_discount_rate", 0.15))
+    mos = float(ss.get("scr_mos_pct", 50)) / 100.0
+    
+    results = deep_analyze_batch(tickers, int(ss["scr_workers"]), bool(ss["scr_live"]), thresholds=thresholds, time_horizon=horizon,discount_rate=discount_rate,mos=mos,)
 
     elapsed = time.time() - start
     meta = {
@@ -1293,6 +1316,23 @@ def _render_settings() -> None:
     # We use [1, 1, 1, 1] to split the screen into 4 quarters
     q1, q2, q3, q4 = st.columns([1, 1, 1, 1])
     
+    st.markdown("##### Valuation assumptions")
+    v_disc_col, v_mos_col, _ = st.columns([1.2, 2.3, 2.5])
+    with v_disc_col:
+        st.selectbox(
+            "Discount rate",
+            options=[0.15, 0.10],
+            format_func=lambda r: f"{r * 100:.0f}%",
+            key="scr_discount_rate",
+        )
+    with v_mos_col:
+        st.slider(
+            "Margin of Safety (%)",
+            min_value=10,
+            max_value=75,
+            step=5,
+            key="scr_mos_pct",
+        )
     with q1:
         _clean_num_input("Cash conversion at least", "scr_cash_conv", 80)
     with q2:
@@ -1378,6 +1418,7 @@ def _view_table(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "Sector": df["sector"],
         "Industry": df["industry"],
         "Exchange": df["exchange"],
+        "Error": df["error"],
     })
     cfg = {
         "Ticker": st.column_config.TextColumn(width="small"),
@@ -1389,6 +1430,7 @@ def _view_table(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "MOS Price": st.column_config.NumberColumn(format=px_fmt),
         "P/E": st.column_config.NumberColumn(format="%.1f"),
         "Market Cap (B)": st.column_config.NumberColumn(format="%.2f"),
+        "Error": st.column_config.TextColumn(width="medium"), 
     }
     return view, cfg
 

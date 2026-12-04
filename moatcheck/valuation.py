@@ -24,7 +24,7 @@ def value_price(
     historical_pe: float | None,
     custom_growth: float | None = None,
     mos: float = 0.5,
-    discount: float = 0.10, # <--- CHANGED FROM 0.15 TO 0.10
+    discount: float = 0.15, # 15% default discount rate to discount the future value back to present
     years: int = 10,
 ) -> ValuationResult | None:
     """Value Price and Margin-of-Safety buy price.
@@ -66,9 +66,6 @@ def value_price(
             source = "big5"
         else:
             source = "analyst"
-
-    # Cap growth at 15%
-    #growth = min(growth, 0.15) #RG
 
     growth_pct = growth * 100
 
@@ -142,6 +139,7 @@ MAX_ANALYST_GROWTH_TRAILING = 0.25
 MAX_BIG5_GROWTH = 0.30
 MIN_BIG5_GROWTH = 0.02
 
+# The Model Growth function chooses the LOWER of the positive Big 5 and Analyst 5 year growth rates.
 def get_model_growth(fin, big5_eps_values: dict) -> float | None:
     """The 'Model' growth rate: lower of (capped Big 5 EPS) and (capped Analyst).
     Used by both the Stock Analyzer and My Investments pages.
@@ -151,9 +149,7 @@ def get_model_growth(fin, big5_eps_values: dict) -> float | None:
     _fg = getattr(fin, "analyst_forward_growth", None)
     if _fg is not None:
         _ag = min(_fg, MAX_ANALYST_GROWTH_FORWARD)
-    elif getattr(fin, "analyst_5yr_growth", None) is not None:
-        _ag = min(fin.analyst_5yr_growth, MAX_ANALYST_GROWTH_TRAILING)
-
+        
     # 2. Get capped Big 5 EPS growth (median of 10y, 5y, 3y)
     _bg = None
     stable_eps = [v for w, v in big5_eps_values.items() if w in (5, 3, 10) and v is not None]
@@ -182,11 +178,11 @@ def calculate_median_valuation(
     dividend_yield: float | None,
     current_price: float | None,
     growth_rate: float | None,
-    historical_pe: float | None = None,  # <-- ADD THIS LINE
-    discount_rate: float = 0.10,
+    historical_pe: float | None = None,
     terminal_growth: float = 0.025,
     aaa_bond_yield: float = 0.045,
-    mos: float = 0.25,
+    discount_rate: float = 0.15,
+    mos: float = 0.5,
     **kwargs,                            # <-- ADD THIS LINE to catch anything else
 ) -> dict:
     """Calculates the 5 standard valuation methods and returns the median."""
@@ -199,6 +195,7 @@ def calculate_median_valuation(
             dcf = dcf_two_stage(
                 fcf_ttm=fcf_ttm, shares_out=shares_outstanding, current_price=current_price,
                 growth_rate=growth_rate, discount_rate=discount_rate, terminal_growth=terminal_growth,
+                mos=mos,
             )
             if dcf and dcf.fair_value:
                 vals.append(("DCF", dcf.fair_value))
@@ -253,6 +250,7 @@ def calculate_median_valuation(
         method = vals[0][0]
     else:
         intrinsic = None
+        
         # If EPS is missing completely, it's likely an ETF. If EPS is just negative, it's a stock we can't value.
         if current_eps is None:
             method = "ETF / Fund"
@@ -260,8 +258,11 @@ def calculate_median_valuation(
             method = "Negative EPS"
         else:
             method = "No models applicable"
+    
+    # NEW: Return a single MOS price for the screener
+    mos_price = intrinsic * (1 - mos) if intrinsic else None
 
-    return {"intrinsic_value": intrinsic, "method": method, "details": details}
+    return {"intrinsic_value": intrinsic, "method": method, "details": details, "mos_price": mos_price}
 
 
 def calculate_model_valuation(
@@ -273,6 +274,8 @@ def calculate_model_valuation(
     current_price: float | None,
     growth_rate: float | None,
     historical_pe: float | None = None,
+    discount_rate: float = 0.15,
+    mos: float = 0.5,
     **kwargs
 ) -> dict:
     """The 'Value Price' model strategy (what the Stock Analyzer top card uses)."""
@@ -285,18 +288,18 @@ def calculate_model_valuation(
         analyst_growth=None,
         historical_pe=historical_pe,
         custom_growth=growth_rate,
+        discount=discount_rate,
+        mos=mos,
     )
     
     if val and val.value_price:
-        return {"intrinsic_value": val.value_price, "method": "Value Price Model", "details": {"Value Price": val}}
-    return {"intrinsic_value": None, "method": "Model Failed", "details": {}}
+        return {"intrinsic_value": val.value_price, "method": "Value Price Model", "details": {"Value Price": val}, "mos_price": val.mos_price,}
+    return {"intrinsic_value": None, "method": "Model Failed", "details": {}, "mos_price": None}
 
 
 # ============================================================
 # 🎯 THE ROUTER — Change this one line to switch strategies!
 # ============================================================
-VALUATION_METHOD = "model"  # Options: "median" or "model"
-
 def calculate_intrinsic_value(
     current_eps: float | None,
     fcf_ttm: float | None,
@@ -305,23 +308,52 @@ def calculate_intrinsic_value(
     dividend_yield: float | None,
     current_price: float | None,
     growth_rate: float | None,
+    valuation_method: str = "model",
+    discount_rate: float = 0.15,
+    mos: float = 0.5,
     **kwargs
 ) -> dict:
-    """The central entry point for all valuation."""
-    if VALUATION_METHOD == "median":
+    """Central entry point for intrinsic valuation.
+
+    valuation_method: "model" (default) or "median".
+    """
+
+    method = valuation_method.strip().lower()
+
+    if method == "median":
         return calculate_median_valuation(
-            current_eps=current_eps, fcf_ttm=fcf_ttm, shares_outstanding=shares_outstanding,
-            book_value_per_share=book_value_per_share, dividend_yield=dividend_yield,
-            current_price=current_price, growth_rate=growth_rate, **kwargs
+            current_eps=current_eps,
+            fcf_ttm=fcf_ttm,
+            shares_outstanding=shares_outstanding,
+            book_value_per_share=book_value_per_share,
+            dividend_yield=dividend_yield,
+            current_price=current_price,
+            growth_rate=growth_rate,
+            discount_rate=discount_rate,
+            mos=mos,
+            **kwargs
         )
-    elif VALUATION_METHOD == "model":
+
+    elif method == "model":
         return calculate_model_valuation(
-            current_eps=current_eps, fcf_ttm=fcf_ttm, shares_outstanding=shares_outstanding,
-            book_value_per_share=book_value_per_share, dividend_yield=dividend_yield,
-            current_price=current_price, growth_rate=growth_rate, **kwargs
+            current_eps=current_eps,
+            fcf_ttm=fcf_ttm,
+            shares_outstanding=shares_outstanding,
+            book_value_per_share=book_value_per_share,
+            dividend_yield=dividend_yield,
+            current_price=current_price,
+            growth_rate=growth_rate,
+            discount_rate=discount_rate,
+            mos=mos,
+            **kwargs
         )
+
     else:
-        raise ValueError(f"Unknown VALUATION_METHOD: {VALUATION_METHOD}")
+        raise ValueError(
+            f"Unknown valuation_method: {valuation_method}. "
+            "Valid options are 'median' or 'model'."
+        )
+    
 def buffett_dcf(
     fcf_ttm: float | None,
     shares_outstanding: float | None,
@@ -393,10 +425,7 @@ def get_ui_growth_rate(mode: str, fin, big5_eps_values: dict | None = None, cust
         # If they explicitly select Big 5, give them the raw median (or fall back to 1y)
         if not big5_eps_values:
             return None
-        stable_eps = [v for w, v in big5_eps_values.items() if int(w) in (10, 5, 3) and v is not None]
-        if stable_eps:
-            return statistics.median(stable_eps)
-        return big5_eps_values.get("1")
+        return eps_median_growth(big5_eps_values)
         
     if mode == "Analyst 5Y growth":
         return getattr(fin, "analyst_5yr_growth", None)
@@ -405,3 +434,23 @@ def get_ui_growth_rate(mode: str, fin, big5_eps_values: dict | None = None, cust
         return custom_pct / 100.0 if custom_pct > 0 else None
         
     return None
+
+# The median growth function  Big 5 EPS growth using 10-, 5-, and 3-year values. Falls back to 1-year EPS growth when none of those periods are available.
+def eps_median_growth(big5_eps_values: dict | None) -> float | None:
+    """Return median Big 5 EPS growth using 10-, 5-, and 3-year values.
+
+    Falls back to 1-year EPS growth when none of those periods are available.
+    """
+    if not big5_eps_values:
+        return None
+
+    stable_eps = [
+        value
+        for window, value in big5_eps_values.items()
+        if int(window) in (10, 5, 3) and value is not None
+    ]
+
+    if stable_eps:
+        return statistics.median(stable_eps)
+
+    return big5_eps_values.get("1")
