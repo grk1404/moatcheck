@@ -161,11 +161,11 @@ def render_etf_dashboard(symbol: str, yft) -> None:
 
 def render_analyzer() -> None:
     st.markdown('<h2 style="margin-bottom: 0.25rem;">🔍 Stock Analyzer <span style="font-size: 0.95rem; font-weight: 500; color: #4CAF50; letter-spacing: 0.03em;">— Separating Wonderful Businesses from the Merely Good</span></h2>', unsafe_allow_html=True)
-    st.caption("Enter a US-listed ticker (e.g. AAPL, MSFT, KO) or an Indian ticker (e.g. RELIANCE, TCS). Results cover 5 key growth rates, five valuation methods, plus Buffett-style health checks.")
+    st.caption("Enter a US-listed ticker (e.g. AAPL, AMZN, KO, NVDA) or an Indian ticker (e.g. RELIANCE, TCS). Results cover 5 key growth rates, five valuation methods, plus Buffett-style health checks.")
     
     _holdings = get_holding_tickers()
     _NONE = "(none)"
-    st.session_state.setdefault("analyzer_ticker_box", "AAPL")
+    st.session_state.setdefault("analyzer_ticker_box", "MSFT")
 
     def _apply_pick() -> None:
         chosen = st.session_state.get("analyzer_pick", _NONE)
@@ -251,7 +251,15 @@ def render_analyzer() -> None:
     _eps_ttm = float(fin.eps.iloc[-1]) if not fin.eps.empty else None
 
     big5 = compute_big5(fin)
-    big5_eps_g = eps_median_growth(big5.eps.values) #Lets use the MEDIAN growth of 3, 5, and 10-year values for Big 5 EPS
+   
+    # Define this ONCE and reuse it
+    _all_big5 = {
+        "eps": big5.eps.values, "fcf": big5.fcf.values, "sales": big5.sales.values,
+        "equity": big5.equity.values, "roic": big5.roic.values,
+    }
+    
+    _cached_model_growth, _ = get_model_growth(fin, _all_big5)
+    big5_eps_g = eps_median_growth(_all_big5["eps"]) #Lets use the MEDIAN growth of 3, 5, and 10-year values for Big 5 EPS
 
     _fg = getattr(fin, "analyst_forward_growth", None)
     if _fg is not None:
@@ -264,7 +272,7 @@ def render_analyzer() -> None:
         _analyst_growth_raw_display = None
         _analyst_growth_label_src = ""
 
-    fin._analyst_growth_for_model = get_model_growth(fin, big5.eps.values)
+    fin._analyst_growth_for_model = _cached_model_growth
     fin._analyst_growth_raw_display = _analyst_growth_raw_display
     fin._analyst_growth_label_src = _analyst_growth_label_src    
 
@@ -286,13 +294,14 @@ def render_analyzer() -> None:
 
     def _moat_conservative_growth() -> float | None: return 0.15
     _MODEL_MODE = "Model (lower of Big 5 & analyst)"
-    def _model_growth() -> float | None: return get_model_growth(fin, big5.eps.values)
+    def _model_growth() -> float | None:         
+        return get_model_growth(fin, _all_big5)[0]
 
 
     def _valuation_growth_rate_label(mode: str) -> str:
         gap2 = "\u00A0" * 2
         gap4 = "\u00A0" * 4
-        if mode == _MODEL_MODE: return f"Model: lower of Big 5 & Analyst:{gap2}{_fmt_pct(_model_growth()) if _model_growth() is not None else 'n/a'}{gap4}"
+        if mode == _MODEL_MODE: return f"Model: lower of Big 5 & Analyst:{gap2}{_fmt_pct(_cached_model_growth) if _cached_model_growth is not None else 'n/a'}{gap4}{gap4}{gap4}{gap4}"
         if mode == "Value conservative": return f"Value conservative:{gap2}{_fmt_pct(_moat_conservative_growth())}"
         if mode == "Big 5 EPS growth": return f"Big 5 EPS growth (median 3,5,10 yrs):{gap2}{_fmt_pct(big5_eps_g) if big5_eps_g is not None else 'n/a'}{gap4}"
         if mode == "Analyst 5Y growth": return f"Analyst 5Y growth:{gap2}{_fmt_pct(fin.analyst_5yr_growth) if fin.analyst_5yr_growth is not None else 'n/a'}"
@@ -319,11 +328,18 @@ def render_analyzer() -> None:
     selected_growth_mode = st.session_state.get("valuation_growth_mode", _MODEL_MODE)
     
     val = st.session_state.get("valuation_growth_result")
+    if selected_growth_mode == _MODEL_MODE:
+                calc_growth = _cached_model_growth
+    else:
+        calc_growth = get_ui_growth_rate(mode=selected_growth_mode, fin=fin, big5_values=_all_big5, custom_pct=float(st.session_state.get("custom_growth_rate", 0) or 0))
+    
     if val is None:
-        calc_growth = get_ui_growth_rate(mode=selected_growth_mode, fin=fin, big5_eps_values=big5.eps.values, custom_pct=float(st.session_state.get("custom_growth_rate", 0) or 0))
+        
+            
         #st.write({"Selected mode": selected_growth_mode,"Actual growth passed to valuation": calc_growth,"Actual growth percentage": f"{calc_growth * 100:.6f}%" if calc_growth is not None else None,"Big5 EPS growth": big5_eps_g,"Model growth": _model_growth(),})
+
         val_res = calculate_intrinsic_value(
-                    current_eps=eps_for_valuation,
+                    current_eps=_eps_ttm_raw,
                     fcf_ttm=float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None,
                     shares_outstanding=fin.shares_outstanding,
                     book_value_per_share=fin.book_value_per_share,
@@ -333,11 +349,42 @@ def render_analyzer() -> None:
                     historical_pe=fin.pe_ratio_ttm,
                     discount_rate=st.session_state.get("valuation_discount_rate", 0.15),
                     mos=st.session_state.get("valuation_mos_pct", 50) / 100.0,
-                    valuation_method="model")
+                    valuation_method="model",
+                    big5_values=_all_big5)
+        
+        # Check if it's the Model path (Value Price) or the Median path (DCF/Fallback)
         if val_res["details"] and "Value Price" in val_res["details"]:
             val = val_res["details"]["Value Price"]
-            st.session_state["valuation_growth_result"] = val
             st.session_state["valuation_calculated_mode"] = selected_growth_mode
+        elif val_res.get("intrinsic_value") is not None:
+            # Create a compatibility wrapper for the Median/DCF path
+            from dataclasses import dataclass
+            @dataclass
+            class FallbackVal:
+                value_price: float
+                mos_price: float
+                growth_rate: float
+                future_pe: float = 0.0
+                future_eps: float = 0.0
+                future_price: float = 0.0
+                discount_rate: float = 0.15
+                horizon_years: int = 10
+                growth_source: str = "Median Fallback"
+                current_eps: float = 0.0
+
+            # Use the growth rate actually calculated, or fallback to 0
+            _actual_g = calc_growth if calc_growth else 0.0
+            val = FallbackVal(
+                value_price=val_res["intrinsic_value"],
+                mos_price=val_res.get("mos_price") or (val_res["intrinsic_value"] * (1 - st.session_state.get("valuation_mos_pct", 50) / 100.0)),
+                growth_rate=_actual_g,
+                growth_source=val_res.get("growth_source", "Median Fallback"),
+                current_eps=_eps_ttm_raw
+            )
+            st.session_state["valuation_calculated_mode"] = "Median (Fallback)"
+            
+        if val is not None:
+            st.session_state["valuation_growth_result"] = val
     
     _VERDICT_TOOLTIPS = {
         "BARGAIN BUY": "Current price is at or below 50% of the MOS Buy Price...",
@@ -385,9 +432,12 @@ def render_analyzer() -> None:
         col.markdown(f'<div style="color: rgba(250,250,250,0.6); font-size: 0.875rem;">Verdict <span title="{tip}" style="cursor: help; color: #4CAF50; margin-left: 4px; font-size: 0.9rem;">&#9432;</span></div><div style="font-size: 2.0rem; font-weight: 400; line-height: 1.2; color: {_COLOR_HEX[color]};">{verdict}</div><div style="font-size: 0.72rem; color: #9aa0a6; line-height: 1.3; margin-top: 0.2rem;">{detail}</div>', unsafe_allow_html=True)
 
     if val is None:
-        _has_positive_eps = (not fin.eps.empty) and bool((fin.eps > 0).any())
-        if not _has_positive_eps: st.warning("⚠️ No Value Price: this company has no profitable year on record, so an earnings-based valuation isn't meaningful. See the P/S Valuation further down.")
-        else: st.warning("⚠️ Cannot compute a Value Price with the selected growth source — the growth data it needs is missing. Pick another source above, or use **Custom** to enter a growth rate.")
+        if getattr(val_res, "growth_source", "").startswith("Runway Check"):
+            st.info(f"ℹ️ **Negative EPS detected.** The EPS growth model doesn't apply. Scroll down to the **DCF Method Valuation** and **Other Intrinsic Value Methods** sections below to see the cash-flow based valuations.")
+        else:
+            _has_positive_eps = (not fin.eps.empty) and bool((fin.eps > 0).any())
+            if not _has_positive_eps: st.warning("⚠️ No Value Price: this company has no profitable year on record...")
+            else: st.warning("⚠️ Cannot compute a Value Price with the selected growth source...")
 
     v_verdict, v_detail, v_color = _verdict_price(fin.current_price, val.mos_price if val else None, val.value_price if val else None)
 
@@ -602,7 +652,8 @@ def render_analyzer() -> None:
 
     if val is not None:
         with st.expander("How the value Price was calculated"):
-            _big5_g_txt = _fmt_pct(get_model_growth(fin, big5.eps.values))
+            _model_growth, _ = get_model_growth(fin, _all_big5)
+            _big5_g_txt = _fmt_pct(_model_growth)
             _analyst_g_txt = _fmt_pct(fin.analyst_5yr_growth)
             _hist_pe_txt = f"{fin.pe_ratio_ttm:.1f}" if fin.pe_ratio_ttm else "no data"
             _default_pe = val.growth_rate * 100 * 2
@@ -644,7 +695,8 @@ def render_analyzer() -> None:
     with dcf_col2: dcf_terminal = st.slider("DCF terminal growth", min_value=0.0, max_value=4.0, value=2.5, step=0.5, format="%.1f%%", help="Perpetual growth rate after the fade period.", key="dcf_terminal_slider") / 100
 
     _fcf_ttm_dcf = float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None
-    _growth_dcf = big5_eps_g if big5_eps_g is not None else fin.analyst_5yr_growth
+    # Use the growth rate from the radio button (or custom input), not the historical Big 5
+    _growth_dcf = calc_growth if calc_growth is not None else big5_eps_g
     _dcf_val = dcf_two_stage(fcf_ttm=_fcf_ttm_dcf, shares_out=fin.shares_outstanding, current_price=fin.current_price, growth_rate=_growth_dcf, discount_rate=dcf_discount, terminal_growth=dcf_terminal)
     if _dcf_val is None: st.info("DCF not computable — needs positive TTM free cash flow and shares outstanding.")
     else:
@@ -690,7 +742,7 @@ def render_analyzer() -> None:
     _fcf_ttm_for_dcf = float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None
     _growth_for_intrinsic = big5_eps_g if big5_eps_g is not None else fin.analyst_5yr_growth
     
-    val_res = calculate_intrinsic_value(current_eps=eps_for_valuation,
+    val_res = calculate_intrinsic_value(current_eps=_eps_ttm_raw,
                                         fcf_ttm=_fcf_ttm_for_dcf, shares_outstanding=fin.shares_outstanding,
                                         book_value_per_share=fin.book_value_per_share, dividend_yield=fin.dividend_yield,
                                         current_price=fin.current_price, growth_rate=_growth_for_intrinsic,

@@ -24,11 +24,8 @@ MIN_GROWTH_RATE = 0.02          # Minimum growth rate for valuation (2%)
 MAX_FUTURE_PE = 25.0            # Maximum future P/E ratio (25x)
 MIN_FUTURE_PE = 8.0             # Minimum future P/E ratio (8x)
 MAX_PE_MULTIPLE = 30.0          # Maximum PE for sanity checks (30x)
-MAX_FCF_MULTIPLE = 30.0         # Maximum FCF multiple for DCF (30x)
-DEFAULT_DISCOUNT_RATE = 0.15    # Buffett's required return (15%)
+MAX_FCF_MULTIPLE = 30.0
 DEFAULT_TERMINAL_GROWTH = 0.025 # Terminal growth rate (2.5%)
-MAX_REASONABLE_EPS_MULTIPLE = 20  # For final sanity check
-MAX_REASONABLE_YEARS = 10        # For final sanity check
 
 
 @dataclass
@@ -40,20 +37,6 @@ class MethodResult:
     verdict: str                    # BUY / WATCH / AVOID / UNKNOWN
     assumptions: dict               # what the number depended on
 
-@dataclass
-class ValueResult:
-    """Result from the Buffett-style value_price calculation."""
-    value_price: float
-    mos_price: float
-    growth_rate: float
-    future_pe: float
-    future_eps: float
-    future_price: float
-    horizon_years: int
-    discount_rate: float
-    growth_source: str
-    current_eps: float
-
 def _verdict(current: float | None, fair: float, mos: float) -> tuple[str, float | None]:
     if current is None or current <= 0:
         return "UNKNOWN", None
@@ -63,112 +46,6 @@ def _verdict(current: float | None, fair: float, mos: float) -> tuple[str, float
     if current <= fair:
         return "WATCH", upside
     return "AVOID", upside
-
-def value_price(
-    current_eps: float | None,
-    big5_eps_growth: float | None,
-    analyst_growth: float | None,
-    historical_pe: float | None,
-    custom_growth: float | None = None,
-) -> ValueResult | None:
-    """
-    Compute Buffett-style intrinsic value (10-year projection + 15% discount).
-    
-    With SANITY CHECKS to prevent unrealistic valuations.
-    """
-    if current_eps is None or current_eps <= 0:
-        return None
-
-    # --- FIX 1: PICK GROWTH RATE WITH SANITY CHECKS ---
-    growth_rate = None
-    growth_source = None
-    
-    if custom_growth is not None and custom_growth > 0:
-        growth_rate = min(custom_growth, MAX_GROWTH_RATE)  # Cap at maximum sustainable growth rate
-        growth_source = "custom"
-    else:
-        # Collect available growth rates
-        candidates = []
-        if big5_eps_growth is not None and big5_eps_growth > 0:
-            candidates.append(("big5", big5_eps_growth))
-        if analyst_growth is not None and analyst_growth > 0:
-            candidates.append(("analyst", analyst_growth))
-        
-        if candidates:
-            # Take the LOWER of Big5 and analyst growth (conservative)
-            candidates.sort(key=lambda x: x[1])
-            growth_rate = candidates[0][1]
-            growth_source = candidates[0][0]
-            
-            # --- FIX 2: CAP GROWTH AT REASONABLE LEVELS ---
-            # 30% is Buffett's maximum sustainable growth rate
-            if growth_rate > MAX_GROWTH_RATE:
-                growth_rate = MAX_GROWTH_RATE
-                growth_source = f"{growth_source}_capped"
-            
-            # If growth is too low (< 2%), use 5% as minimum
-            if growth_rate < MIN_GROWTH_RATE:
-                growth_rate = MIN_GROWTH_RATE
-                growth_source = "minimum_5pct"
-    
-    if growth_rate is None or growth_rate <= 0:
-        return None
-
-    # --- FIX 3: FUTURE PE WITH SANITY CHECK ---
-    # Historical PE, but capped at a reasonable range
-    if historical_pe is not None and historical_pe > 0:
-        future_pe = min(historical_pe, MAX_FUTURE_PE)  # Cap PE at maximum for safety
-        if future_pe < MIN_FUTURE_PE:
-            future_pe = MIN_FUTURE_PE  # Minimum PE of 8
-    else:
-        # Default: 2x growth rate, capped
-        future_pe = min(growth_rate * 100 * 2, MAX_FUTURE_PE)
-        if future_pe < MIN_FUTURE_PE:
-            future_pe = MIN_FUTURE_PE
-
-    # --- FIX 4: PROJECT EPS WITH FADE ---
-    horizon_years = MAX_REASONABLE_YEARS
-    discount_rate = DEFAULT_DISCOUNT_RATE  # Buffett's required return
-    
-    # Calculate future EPS with growth rate
-    future_eps = current_eps * ((1 + growth_rate) ** horizon_years)
-    
-    # --- FIX 5: SANITY CHECK THE RESULT ---
-    # If future_eps is unreasonably high, apply a fade factor
-    if future_eps / current_eps > 5:  # More than 5x current EPS is suspicious
-        # Use a more conservative approach: linear growth to 2x then fade
-        fade_years = 5
-        eps_values = [current_eps]
-        for i in range(1, horizon_years + 1):
-            if i <= fade_years:
-                eps_values.append(eps_values[-1] * (1 + growth_rate))
-            else:
-                eps_values.append(eps_values[-1] * (1 + growth_rate * 0.5))
-        future_eps = eps_values[-1]
-
-    future_price = future_eps * future_pe
-    value_price = future_price / ((1 + discount_rate) ** horizon_years)
-    mos_price = value_price * 0.5  # 50% margin of safety
-
-    # --- FIX 6: FINAL SANITY CHECK ---
-    # Value should not exceed 10x current EPS * 20 PE
-    max_reasonable = current_eps * MAX_REASONABLE_EPS_MULTIPLE * MAX_REASONABLE_YEARS
-    if value_price > max_reasonable:
-        value_price = max_reasonable
-        mos_price = value_price * 0.5
-
-    return ValueResult(
-        value_price=value_price,
-        mos_price=mos_price,
-        growth_rate=growth_rate,
-        future_pe=future_pe,
-        future_eps=future_eps,
-        future_price=future_price,
-        horizon_years=horizon_years,
-        discount_rate=discount_rate,
-        growth_source=growth_source,
-        current_eps=current_eps,
-    )
 
 def dcf_two_stage(
     fcf_ttm: float | None,
@@ -458,4 +335,58 @@ def peg_fair_value(
             "peg_ratio_now": peg_current,
             "margin_of_safety": mos,
         },
+    )
+
+def buffett_dcf(
+    fcf_ttm: float | None,
+    shares_outstanding: float | None,
+    current_price: float | None,
+    growth_rate: float | None,
+    discount_rate: float = 0.10,
+    terminal_growth: float = 0.025,
+    mos: float = 0.25,
+):
+    """Warren Buffett style Owner Earnings DCF."""
+    if not fcf_ttm or fcf_ttm <= 0 or not shares_outstanding or shares_outstanding <= 0:
+        return None
+
+    g = min(max(growth_rate or 0.0, 0.0), 0.20)
+    tg = terminal_growth
+    r = discount_rate
+
+    pv = 0.0
+    for year in range(1, 11):
+        fcf_year = fcf_ttm * (1 + g) ** year
+        pv += fcf_year / (1 + r) ** year
+
+    fcf_year_11 = fcf_ttm * (1 + g) ** 10 * (1 + tg)
+    tv = fcf_year_11 / (r - tg)
+    pv_tv = tv / (1 + r) ** 10
+
+    total_equity_value = pv + pv_tv
+    fair_value = total_equity_value / shares_outstanding
+    mos_price = fair_value * (1 - mos)
+
+    upside_pct = (fair_value - current_price) / current_price if current_price else None
+    if upside_pct is None:
+        verdict = "N/A"
+    elif upside_pct >= 0.15:
+        verdict = "BUY"
+    elif upside_pct >= -0.05:
+        verdict = "WATCH"
+    else:
+        verdict = "AVOID"
+
+    return MethodResult(
+        name="Buffett DCF",
+        fair_value=fair_value,
+        mos_price=mos_price,
+        upside_pct=upside_pct,
+        verdict=verdict,
+        assumptions={
+            "fcf_ttm": fcf_ttm,
+            "growth_rate": g,
+            "discount_rate": r,
+            "terminal_growth": tg,
+        }        
     )

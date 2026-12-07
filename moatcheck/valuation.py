@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+
 from dataclasses import dataclass
 import statistics
+import math
+
+from .intrinsic import dcf_two_stage, peter_lynch_fair, graham_formula, peg_fair_value, buffett_dcf
 
 @dataclass
 class ValuationResult:
     current_eps: float
-    growth_rate: float          # decimal, e.g. 0.15 for 15%
+    growth_rate: float
     future_pe: float
     future_eps: float
     future_price: float
@@ -14,73 +18,156 @@ class ValuationResult:
     mos_price: float
     discount_rate: float
     horizon_years: int
-    growth_source: str          # "big5", "analyst", or "min(big5, analyst)"
+    growth_source: str
 
+# ============================================================
+# CONSTANTS
+# ============================================================
+MAX_ANALYST_GROWTH_FORWARD = 0.40
+MAX_ANALYST_GROWTH_TRAILING = 0.25
+MAX_BIG5_GROWTH = 0.30
+MIN_BIG5_GROWTH = 0.02
+MAX_PE_RATIO = 25.0
+
+# ============================================================
+# 1. GROWTH CALCULATION HELPERS
+# ============================================================
+
+def eps_median_growth(big5_eps_values: dict | None) -> float | None:
+    """Return raw median Big 5 EPS growth using 10-, 5-, and 3-year values."""
+    if not big5_eps_values:
+        return None
+    stable_eps = [
+        value for window, value in big5_eps_values.items()
+        if int(window) in (10, 5, 3) and value is not None
+    ]
+    if stable_eps:
+        return statistics.median(stable_eps)
+    return big5_eps_values.get("1") or big5_eps_values.get(1)
+
+def get_fcf_median_growth(big5_values: dict) -> float | None:
+    """Extract the median FCF growth from the Big 5 dictionary."""
+    if not big5_values: return None
+    fcf_vals = big5_values.get("fcf", {})
+    stable_fcf = [v for w, v in fcf_vals.items() if int(w) in (5, 3, 10) and v is not None]
+    if stable_fcf:
+        return statistics.median(stable_fcf)
+    return None
+
+def blend_with_analyst(historical_growth: float, analyst_5y: float | None) -> float:
+    """Guardrail 2: Blend historical growth with analyst 5Y. Takes the lower positive value."""
+    if analyst_5y is not None and analyst_5y > 0:
+        return min(historical_growth, analyst_5y)
+    # If analyst is negative or missing, we still return historical, but the caller 
+    # can decide to discard if it's a special situation.
+    return historical_growth
+
+def get_model_growth(fin, big5_values: dict) -> tuple[float | None, str]:
+    """The 'Model' growth rate. Returns (growth_rate, source_string)."""
+    # 1. Base Big 5 EPS
+    _raw_eps_median = eps_median_growth(big5_values.get("eps", {}))
+    
+    # 2. Analyst Forward
+    _ag = None
+    _fg = getattr(fin, "analyst_forward_growth", None)
+    if _fg is not None:
+        _ag = min(_fg, MAX_ANALYST_GROWTH_FORWARD)
+
+    # 3. Check for EPS Fallback to FCF
+    source = "Direct (EPS/Analyst)"
+    if _raw_eps_median is not None and _raw_eps_median <= 0:
+        # Fallback to FCF
+        fcf_median = get_fcf_median_growth(big5_values)
+        if fcf_median is not None:
+            analyst_5y = getattr(fin, "analyst_5yr_growth", None)
+            _raw_eps_median = blend_with_analyst(fcf_median, analyst_5y)
+            source = "FCF Fallback (Negative EPS)"
+
+    if _raw_eps_median is not None:
+        _bg = min(max(_raw_eps_median, MIN_BIG5_GROWTH), MAX_BIG5_GROWTH)
+    else:
+        _bg = None
+
+    # Model chooses the lower of positive Big 5 and Analyst
+    cands = [g for g in (_bg, _ag) if g is not None and g > 0]
+    if cands:
+        return min(cands), source
+    return None, "None"
+
+def get_ui_growth_rate(mode: str, fin, big5_values: dict | None = None, custom_pct: float = 0.0) -> float | None:
+    """Translates the UI radio button selection into a growth rate."""
+    if mode == "Model (lower of Big 5 & analyst)":
+        return get_model_growth(fin, big5_values or {})[0]
+    if mode == "Value conservative":
+        return 0.15
+    if mode == "Big 5 EPS growth":
+        return eps_median_growth(big5_values.get("eps", {}))
+    if mode == "Analyst 5Y growth":
+        return getattr(fin, "analyst_5yr_growth", None)
+    if mode == "Custom":
+        return custom_pct / 100.0 if custom_pct > 0 else None
+    return None
+
+def run_fallback_chain(big5_values: dict | None) -> tuple[float | None, str]:
+    """The 4-step fallback chain: FCF -> Sales -> BVPS -> ROIC."""
+    if not big5_values:
+        return None, "None"
+        
+    def _median(key):
+        vals = big5_values.get(key, {})
+        stable = [v for w, v in vals.items() if int(w) in (5, 3, 10) and v is not None]
+        return statistics.median(stable) if stable else None
+
+    for metric, source_name in [("fcf", "FCF Fallback"), ("sales", "Sales Fallback"), 
+                                ("equity", "BVPS Fallback"), ("roic", "ROIC Fallback")]:
+        raw = _median(metric)
+        if raw is not None:
+            return min(max(raw, MIN_BIG5_GROWTH), MAX_BIG5_GROWTH), source_name
+            
+    return None, "Missing Growth (EPS, FCF, Sales, BVPS, ROIC)"
+
+# ============================================================
+# 2. CORE VALUATION MATH
+# ============================================================
 
 def value_price(
     current_eps: float,
-    big5_eps_growth: float | None,
-    analyst_growth: float | None,
+    growth: float,
     historical_pe: float | None,
-    custom_growth: float | None = None,
     mos: float = 0.5,
-    discount: float = 0.15, # 15% default discount rate to discount the future value back to present
+    discount: float = 0.15,
     years: int = 10,
 ) -> ValuationResult | None:
-    """Value Price and Margin-of-Safety buy price.
-
-    Returns None when we can't produce an honest number (missing EPS,
-    missing every growth estimate, or non-positive inputs).
-
-    Method (from Value):
-      1. growth = min(big5 EPS growth, analyst 5yr estimate) — take the lower.
-         Cap at 15% to stay conservative even for great businesses.
-      2. future_pe = min(historical avg PE, 2 * growth_rate_as_percent).
-      3. future_eps = current_eps * (1 + growth) ** years.
-      4. future_price = future_eps * future_pe.
-      5. value = future_price discounted back `years` at `discount` (15%).
-      6. mos_price = value * (1 - mos), default half of value.
-    """
+    """Guardrail 1: EPS compounding with fade and P/E caps."""
     if current_eps is None or current_eps <= 0:
         return None
 
-    # Use custom growth when provided; otherwise use the lower
-    # of Big5 and analyst growth estimates.
-    if custom_growth is not None and custom_growth > 0:
-        growth = custom_growth
-        source = "custom"
+    # Cap stage 1 growth at 20%
+    g_stage1 = min(growth, 0.20)
+    # Fade to 8% for years 6-10
+    g_stage2 = 0.08 if years > 5 else g_stage1
+    
+    # Compound EPS
+    if years <= 5:
+        future_eps = current_eps * (1 + g_stage1) ** years
     else:
-        candidates = [
-            g for g in (big5_eps_growth, analyst_growth)
-            if g is not None and g > 0
-        ]
+        eps_at_year_5 = current_eps * (1 + g_stage1) ** 5
+        future_eps = eps_at_year_5 * (1 + g_stage2) ** (years - 5)
 
-        if not candidates:
-            return None
-
-        growth = min(candidates)
-
-        if big5_eps_growth is not None and analyst_growth is not None:
-            source = "min(big5, analyst)"
-        elif big5_eps_growth is not None:
-            source = "big5"
-        else:
-            source = "analyst"
-
-    growth_pct = growth * 100
-
+    # Cap P/E at MAX_PE_RATIO
+    growth_pct = g_stage2 * 100
     default_pe = growth_pct * 2
     if historical_pe is not None and historical_pe > 0:
-        future_pe = min(historical_pe, default_pe)
+        future_pe = min(historical_pe, default_pe, MAX_PE_RATIO)
     else:
-        future_pe = default_pe
+        future_pe = min(default_pe, MAX_PE_RATIO)
 
-    future_eps = current_eps * (1 + growth) ** years
     future_price = future_eps * future_pe
     value = future_price / ((1 + discount) ** years)
     mos_price = value * (1 - mos)
 
-    return ValuationResult(current_eps=current_eps,
+    return ValuationResult(
+        current_eps=current_eps,
         growth_rate=growth,
         future_pe=future_pe,
         future_eps=future_eps,
@@ -89,9 +176,8 @@ def value_price(
         mos_price=mos_price,
         discount_rate=discount,
         horizon_years=years,
-        growth_source=source,
+        growth_source="", # Set by router
     )
-
 
 def payback_time(
     fcf_ttm: float | None,
@@ -99,21 +185,12 @@ def payback_time(
     market_cap: float | None,
     max_years: int = 30,
 ) -> float | None:
-    """Years to recoup the market cap from cumulative growing owner earnings.
-
-    Town's rule from *Payback Time*: pass if <= 8 years. Uses simple annual
-    compounding of FCF at `growth_rate` and sums until cumulative FCF meets
-    market cap. Returns None if any input is missing or FCF is non-positive.
-    Returns `max_years` if it never pays back within the cap.
-    """
     if fcf_ttm is None or fcf_ttm <= 0:
         return None
     if market_cap is None or market_cap <= 0:
         return None
     if growth_rate is None:
         growth_rate = 0.0
-    # Cap growth for the payback projection — keeps the number sane for
-    # young high-growth companies where extrapolating 30%+ forever is silly.
     growth_rate = min(max(growth_rate, 0.0), 0.20)
 
     cumulative = 0.0
@@ -125,7 +202,6 @@ def payback_time(
 
 
 def debt_to_fcf(long_term_debt: float | None, fcf_ttm: float | None) -> float | None:
-    """Long-term debt / TTM free cash flow. Pass < 3."""
     if long_term_debt is None or fcf_ttm is None:
         return None
     if fcf_ttm <= 0:
@@ -134,56 +210,17 @@ def debt_to_fcf(long_term_debt: float | None, fcf_ttm: float | None) -> float | 
         return 0.0
     return long_term_debt / fcf_ttm
 
-MAX_ANALYST_GROWTH_FORWARD = 0.40
-MAX_ANALYST_GROWTH_TRAILING = 0.25
-MAX_BIG5_GROWTH = 0.30
-MIN_BIG5_GROWTH = 0.02
 
-# The Model Growth function chooses the LOWER of the positive Big 5 and Analyst 5 year growth rates.
-def get_model_growth(fin, big5_eps_values: dict) -> float | None:
-    """The 'Model' growth rate: lower of (capped Big 5 EPS) and (capped Analyst).
-    Used by both the Stock Analyzer and My Investments pages.
-    """
-    # 1. Get capped analyst growth
-    _ag = None
-    _fg = getattr(fin, "analyst_forward_growth", None)
-    if _fg is not None:
-        _ag = min(_fg, MAX_ANALYST_GROWTH_FORWARD)
-        
-    # 2. Get capped Big 5 EPS growth (median of 10y, 5y, 3y)
-    _bg = None
-    stable_eps = [v for w, v in big5_eps_values.items() if w in (5, 3, 10) and v is not None]
-    if stable_eps:
-        _bg = min(max(statistics.median(stable_eps), MIN_BIG5_GROWTH), MAX_BIG5_GROWTH)
-    else:
-        _fallback = big5_eps_values.get(1) or big5_eps_values.get(3) or big5_eps_values.get(5)
-        if _fallback is not None:
-            _bg = min(max(_fallback, MIN_BIG5_GROWTH), MAX_BIG5_GROWTH)
-
-    # 3. The Model chooses the lower of the positive Big 5 and Analyst
-    cands = [g for g in (_bg, _ag) if g is not None and g > 0]
-    return min(cands) if cands else None
 
 # ============================================================
-# CENTRALIZED VALUATION METHODS
+# 3. STRATEGY ROUTING
 # ============================================================
-
-from .intrinsic import dcf_two_stage, peter_lynch_fair, graham_number, graham_formula, peg_fair_value
 
 def calculate_median_valuation(
-    current_eps: float | None,
-    fcf_ttm: float | None,
-    shares_outstanding: float | None,
-    book_value_per_share: float | None,
-    dividend_yield: float | None,
-    current_price: float | None,
-    growth_rate: float | None,
-    historical_pe: float | None = None,
-    terminal_growth: float = 0.025,
-    aaa_bond_yield: float = 0.045,
-    discount_rate: float = 0.15,
-    mos: float = 0.5,
-    **kwargs,                            # <-- ADD THIS LINE to catch anything else
+    current_eps: float | None, fcf_ttm: float | None, shares_outstanding: float | None,
+    book_value_per_share: float | None, dividend_yield: float | None, current_price: float | None,
+    growth_rate: float | None, historical_pe: float | None = None, terminal_growth: float = 0.025,
+    aaa_bond_yield: float = 0.045, discount_rate: float = 0.15, mos: float = 0.5, **kwargs,
 ) -> dict:
     """Calculates the 5 standard valuation methods and returns the median."""
     vals = []
@@ -210,15 +247,11 @@ def calculate_median_valuation(
             vals.append(("Lynch", lynch.fair_value))
             details["Lynch"] = lynch
 
-        # 3. Buffett DCF (Replaces Graham Number)
+        # 3. Buffett DCF
         b_dcf = buffett_dcf(
-            fcf_ttm=fcf_ttm,
-            shares_outstanding=shares_outstanding,
-            current_price=current_price,
-            growth_rate=growth_rate,
-            discount_rate=discount_rate,
-            terminal_growth=terminal_growth,
-            mos=mos,
+            fcf_ttm=fcf_ttm, shares_outstanding=shares_outstanding,
+            current_price=current_price, growth_rate=growth_rate,
+            discount_rate=discount_rate, terminal_growth=terminal_growth, mos=mos,
         )
         if b_dcf and b_dcf.fair_value:
             vals.append(("Buffett DCF", b_dcf.fair_value))
@@ -250,8 +283,6 @@ def calculate_median_valuation(
         method = vals[0][0]
     else:
         intrinsic = None
-        
-        # If EPS is missing completely, it's likely an ETF. If EPS is just negative, it's a stock we can't value.
         if current_eps is None:
             method = "ETF / Fund"
         elif current_eps <= 0:
@@ -259,198 +290,80 @@ def calculate_median_valuation(
         else:
             method = "No models applicable"
     
-    # NEW: Return a single MOS price for the screener
     mos_price = intrinsic * (1 - mos) if intrinsic else None
-
     return {"intrinsic_value": intrinsic, "method": method, "details": details, "mos_price": mos_price}
 
-
-def calculate_model_valuation(
-    current_eps: float | None,
-    fcf_ttm: float | None,
-    shares_outstanding: float | None,
-    book_value_per_share: float | None,
-    dividend_yield: float | None,
-    current_price: float | None,
-    growth_rate: float | None,
-    historical_pe: float | None = None,
-    discount_rate: float = 0.15,
-    mos: float = 0.5,
-    **kwargs
+def calculate_eps_growth_valuation(
+    current_eps: float | None, fcf_ttm: float | None, shares_outstanding: float | None,
+    book_value_per_share: float | None, dividend_yield: float | None, current_price: float | None,
+    growth_rate: float | None, historical_pe: float | None = None,
+    discount_rate: float = 0.15, mos: float = 0.5, **kwargs
 ) -> dict:
-    """The 'Value Price' model strategy (what the Stock Analyzer top card uses)."""
+    """The 'EPS Growth Rate' strategy (formerly 'Model')."""
     if not current_eps or current_eps <= 0 or not growth_rate:
-        return {"intrinsic_value": None, "method": "ETF / Fund" if current_eps is None else "No growth", "details": {}}
+        return {"intrinsic_value": None, "method": "No EPS/Growth", "details": {}, "mos_price": None}
 
     val = value_price(
         current_eps=current_eps,
-        big5_eps_growth=None,
-        analyst_growth=None,
+        growth=growth_rate,
         historical_pe=historical_pe,
-        custom_growth=growth_rate,
         discount=discount_rate,
-        mos=mos,
+        mos=mos
     )
     
     if val and val.value_price:
-        return {"intrinsic_value": val.value_price, "method": "Value Price Model", "details": {"Value Price": val}, "mos_price": val.mos_price,}
+        return {"intrinsic_value": val.value_price, "method": "EPS Growth Valuation", "details": {"Value Price": val}, "mos_price": val.mos_price}
+    
     return {"intrinsic_value": None, "method": "Model Failed", "details": {}, "mos_price": None}
 
+# ============================================================
+# 4. CENTRAL ROUTER
+# ============================================================
 
-# ============================================================
-# 🎯 THE ROUTER — Change this one line to switch strategies!
-# ============================================================
 def calculate_intrinsic_value(
-    current_eps: float | None,
-    fcf_ttm: float | None,
-    shares_outstanding: float | None,
-    book_value_per_share: float | None,
-    dividend_yield: float | None,
-    current_price: float | None,
-    growth_rate: float | None,
-    valuation_method: str = "model",
-    discount_rate: float = 0.15,
-    mos: float = 0.5,
-    **kwargs
+    current_eps: float | None, fcf_ttm: float | None, shares_outstanding: float | None,
+    book_value_per_share: float | None, dividend_yield: float | None, current_price: float | None,
+    growth_rate: float | None, valuation_method: str = "model", discount_rate: float = 0.15,
+    mos: float = 0.5, big5_values: dict | None = None, **kwargs
 ) -> dict:
-    """Central entry point for intrinsic valuation.
-
-    valuation_method: "model" (default) or "median".
-    """
-
-    method = valuation_method.strip().lower()
-
-    if method == "median":
-        return calculate_median_valuation(
-            current_eps=current_eps,
-            fcf_ttm=fcf_ttm,
-            shares_outstanding=shares_outstanding,
-            book_value_per_share=book_value_per_share,
-            dividend_yield=dividend_yield,
-            current_price=current_price,
-            growth_rate=growth_rate,
-            discount_rate=discount_rate,
-            mos=mos,
-            **kwargs
-        )
-
-    elif method == "model":
-        return calculate_model_valuation(
-            current_eps=current_eps,
-            fcf_ttm=fcf_ttm,
-            shares_outstanding=shares_outstanding,
-            book_value_per_share=book_value_per_share,
-            dividend_yield=dividend_yield,
-            current_price=current_price,
-            growth_rate=growth_rate,
-            discount_rate=discount_rate,
-            mos=mos,
-            **kwargs
-        )
-
-    else:
-        raise ValueError(
-            f"Unknown valuation_method: {valuation_method}. "
-            "Valid options are 'median' or 'model'."
-        )
+    """Central entry point for intrinsic valuation."""
     
-def buffett_dcf(
-    fcf_ttm: float | None,
-    shares_outstanding: float | None,
-    current_price: float | None,
-    growth_rate: float | None,
-    discount_rate: float = 0.10,
-    terminal_growth: float = 0.025,
-    mos: float = 0.25,
-):
-    """Warren Buffett style Owner Earnings DCF."""
-    if not fcf_ttm or fcf_ttm <= 0 or not shares_outstanding or shares_outstanding <= 0:
-        return None
-
-    # Buffett never assumes high growth forever. Cap it at 20% for the DCF.
-    g = min(max(growth_rate or 0.0, 0.0), 0.20)
-    tg = terminal_growth
-    r = discount_rate
-
-    # Project 10 years of Free Cash Flow and discount to present value
-    pv = 0.0
-    for year in range(1, 11):
-        fcf_year = fcf_ttm * (1 + g) ** year
-        pv += fcf_year / (1 + r) ** year
-
-    # Terminal Value (Gordon Growth Model)
-    fcf_year_11 = fcf_ttm * (1 + g) ** 10 * (1 + tg)
-    tv = fcf_year_11 / (r - tg)
-    pv_tv = tv / (1 + r) ** 10
-
-    total_equity_value = pv + pv_tv
-    fair_value = total_equity_value / shares_outstanding
-    mos_price = fair_value * (1 - mos)
-
-    upside_pct = (fair_value - current_price) / current_price if current_price else None
-    if upside_pct is None:
-        verdict = "N/A"
-    elif upside_pct >= 0.15:
-        verdict = "BUY"
-    elif upside_pct >= -0.05:
-        verdict = "WATCH"
-    else:
-        verdict = "AVOID"
-
-    from .intrinsic import MethodResult
-    return MethodResult(
-        name="Buffett DCF",
-        fair_value=fair_value,
-        mos_price=mos_price,
-        upside_pct=upside_pct,
-        verdict=verdict,
-        assumptions=(
-            f"FCF: ${fcf_ttm/1e9:.2f}B | Growth: {g*100:.1f}% | Discount: {r*100:.0f}% | "
-            f"Terminal: {tg*100:.1f}% | Margin of Safety: {mos*100:.0f}%"
-        )
-    )
-
-def get_ui_growth_rate(mode: str, fin, big5_eps_values: dict | None = None, custom_pct: float = 0.0) -> float | None:
-    """Translates the UI radio button selection into a growth rate."""
+    final_growth = growth_rate
+    growth_source = "Direct (EPS/Analyst)"
     
-    # 1. The Model just calls the central function.
-    if mode == "Model (lower of Big 5 & analyst)":
-        return get_model_growth(fin, big5_eps_values or {})
+    # 1. Fallback Chain
+    if final_growth is None:
+        final_growth, growth_source = run_fallback_chain(big5_values)
         
-    # 2. The other options do exactly what they say on the tin.
-    if mode == "Value conservative":
-        return 0.15
-        
-    if mode == "Big 5 EPS growth":
-        # If they explicitly select Big 5, give them the raw median (or fall back to 1y)
-        if not big5_eps_values:
-            return None
-        return eps_median_growth(big5_eps_values)
-        
-    if mode == "Analyst 5Y growth":
-        return getattr(fin, "analyst_5yr_growth", None)
-        
-    if mode == "Custom":
-        return custom_pct / 100.0 if custom_pct > 0 else None
-        
-    return None
+    if growth_source.endswith("Fallback"):
+        print(f"🔄 FALLBACK TRIGGERED: {growth_source} used. Rate: {final_growth * 100:.1f}%")
 
-# The median growth function  Big 5 EPS growth using 10-, 5-, and 3-year values. Falls back to 1-year EPS growth when none of those periods are available.
-def eps_median_growth(big5_eps_values: dict | None) -> float | None:
-    """Return median Big 5 EPS growth using 10-, 5-, and 3-year values.
+    # 2. Runway Check (Guardrail 3)
+    # If EPS growth is negative, or EPS is missing, force the Median (DCF) path.
+    raw_eps_med = eps_median_growth(big5_values.get("eps", {}) if big5_values else {})
+    is_special_situation = (current_eps is None or current_eps <= 0 or (raw_eps_med is not None and raw_eps_med <= 0))
+    
+    if valuation_method == "model" and is_special_situation:
+        valuation_method = "median"
+        growth_source = "Runway Check (Negative EPS -> Median)"
 
-    Falls back to 1-year EPS growth when none of those periods are available.
-    """
-    if not big5_eps_values:
-        return None
+    # 3. Route
+    if valuation_method == "median":
+        res = calculate_median_valuation(
+            current_eps=current_eps, fcf_ttm=fcf_ttm, shares_outstanding=shares_outstanding,
+            book_value_per_share=book_value_per_share, dividend_yield=dividend_yield,
+            current_price=current_price, growth_rate=final_growth,
+            discount_rate=discount_rate, mos=mos, **kwargs
+        )
+    elif valuation_method == "model":
+        res = calculate_eps_growth_valuation(
+            current_eps=current_eps, fcf_ttm=fcf_ttm, shares_outstanding=shares_outstanding,
+            book_value_per_share=book_value_per_share, dividend_yield=dividend_yield,
+            current_price=current_price, growth_rate=final_growth,
+            discount_rate=discount_rate, mos=mos, **kwargs
+        )
+    else:
+        raise ValueError(f"Unknown valuation_method: {valuation_method}.")
 
-    stable_eps = [
-        value
-        for window, value in big5_eps_values.items()
-        if int(window) in (10, 5, 3) and value is not None
-    ]
-
-    if stable_eps:
-        return statistics.median(stable_eps)
-
-    return big5_eps_values.get("1")
+    res["growth_source"] = growth_source
+    return res

@@ -338,6 +338,7 @@ def _row_to_dict(r: ScreenerRow) -> dict:
         "sector": r.sector, "industry": r.industry,
         "market_cap": r.market_cap, "error": r.error,
         "big5_values": r.big5_values,
+        "growth_info": r.growth_info,
     }
 
 
@@ -368,6 +369,7 @@ def _row_from_dict(d: dict) -> ScreenerRow:
         market_cap=_f(d.get("market_cap")),
         error=d.get("error"),
         big5_values=d.get("big5_values"),
+        growth_info=d.get("growth_info"),
     )
 
 # ==================== CONFIGURATION ====================
@@ -424,6 +426,7 @@ class ScreenerRow:
     error: str | None = None
     transient: bool = False    # SEC/Yahoo hiccup: retry, never cache
     big5_values: dict | None = None   # growth numbers per metric/window (independent of thresholds)
+    growth_info: str | None = None
 
 
 _VERDICT_COLORS = {
@@ -622,9 +625,11 @@ def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10
             historical_pe = None
 
         # 1. Use the central helper to determine the Model growth rate
-        _growth_rate = get_model_growth(fin, big5.eps.values)
-        print(f"DEBUG: {ticker} growth rate = {_growth_rate}, time_horizon = {time_horizon}")
+        _all_big5 = {"eps": big5.eps.values,"fcf": big5.fcf.values,"sales": big5.sales.values,"equity": big5.equity.values,"roic": big5.roic.values,}
 
+        _growth_rate, _model_source = get_model_growth(fin, _all_big5)
+        print(f"DEBUG: {ticker} growth rate = {_growth_rate} ({_model_source}), time_horizon = {time_horizon}")
+        
         # 2. Call the central router
         res = calculate_intrinsic_value(
             current_eps=current_eps,
@@ -638,31 +643,32 @@ def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10
             discount_rate=discount_rate,
             mos=mos,
             historical_pe=historical_pe,
+            big5_values=_all_big5,
         )
 
         # 3. Extract the values directly from the returned dict
         value_price_val = res.get("intrinsic_value")
         mos_price_val = res.get("mos_price")
+
+         # 4. Get the actual growth source from the router
+        _actual_source = res.get("growth_source", "unknown")
         
-        # Fallback just in case a route doesn't return mos_price
+        # 5. Fallback just in case a route doesn't return mos_price
         if mos_price_val is None and value_price_val:
             mos_price_val = value_price_val * (1 - mos)
-        # Get the actual growth rate used from the "Value Price" object
-        _details = res.get("details", {})
-        _val_obj = _details.get("Value Price")
-        _g_used = _val_obj.growth_rate if _val_obj else _growth_rate
         
-        _g_txt = f"g={_g_used * 100:.1f}%" if _g_used is not None else "g=n/a"
+        # Get the actual growth rate used from the "Value Price" object        
+        _g_used = _growth_rate
 
-        # --- NEW: Capture why valuation failed ---
+        # Capture why valuation failed ---
         _val_error = None
         if value_price_val is None:
             if current_eps is None or current_eps <= 0:
                 _val_error = "Negative or missing EPS"
-            elif big5_eps_growth(big5) is None:
-                _val_error = "Missing Big 5 Growth"
+            elif _growth_rate is None:
+                _val_error = "Missing Growth (EPS, FCF, Sales, BVPS, ROIC)"
             else:
-                _val_error = "DCF model returned None"
+                _val_error = f"Valuation failed: {res.get('method', 'unknown')}"
 
         # An intrinsic value more than 25x the market price is almost always bad input data.
         if value_price_val is not None and fin.current_price and fin.current_price > 0:
@@ -670,9 +676,19 @@ def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10
                 value_price_val = None
                 mos_price_val = None
                 _val_error = "Intrinsic value > 25x the market price is almost always bad input data - anyway confirm manually."
+        # 1. Evaluate the verdict
         verdict = verdict_price(fin.current_price, mos_price_val, value_price_val)
+
+         # 2. Format the diagnostic text (this is NOT an error)
+        _g_txt = f"g={_g_used * 100:.1f}%" if _g_used is not None else "g=n/a"
+        if "Fallback" in _actual_source:
+            _g_txt = f"{_g_txt} | {_actual_source}"
         
-        final_error = f"{_val_error} | {_g_txt}" if _val_error else _g_txt
+        # 3. Only put REAL errors in the error column
+        if _val_error:
+            final_error = f"{_val_error} | {_g_txt}"
+        else:
+            final_error = None  # <--- Crucial change        
 
         exch = fin.exchange
         t_up = ticker.upper()
@@ -698,6 +714,7 @@ def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10
             market_cap=fin.market_cap,
             error=final_error,
             big5_values=_big5_values(big5),
+            growth_info=_g_txt,
         )
     except EdgarTransientError as e:
         return _error_row(ticker, e, transient=True)
@@ -994,7 +1011,7 @@ _BIG5_ROWS = [
 ]
 
 _FRAME_COLS = ["ticker", "company", "verdict", "score", "stock_price", "value_price", "mos_price",
-               "pe_ratio", "market_cap", "sector", "industry", "exchange", "error"]
+               "pe_ratio", "market_cap", "sector", "industry", "exchange", "error", "growth_info"]
 
 _VERDICT_BADGE = {
     "BARGAIN BUY": "💎 BARGAIN BUY", "BUY": "🟢 BUY", "WATCH": "🟡 WATCH", "AVOID": "🔴 AVOID",
@@ -1014,6 +1031,7 @@ def rows_to_frame(rows: list[ScreenerRow]) -> pd.DataFrame:
         "pe_ratio": _safe_float(r.pe_ratio), "market_cap": _safe_float(r.market_cap),
         "sector": r.sector or "", "industry": r.industry or "", "exchange": r.exchange or "",
         "error": r.error or "",
+        "growth_info": r.growth_info or "",
     } for r in rows]
     return pd.DataFrame(recs, columns=_FRAME_COLS)
 
@@ -1037,6 +1055,7 @@ def frame_to_rows(df: pd.DataFrame) -> list[ScreenerRow]:
             exchange=s(rec.get("exchange")) or None, sector=s(rec.get("sector")) or None,
             industry=s(rec.get("industry")) or None, market_cap=f(rec.get("market_cap")),
             error=s(rec.get("error")) or None,
+            growth_info=s(rec.get("growth_info")) or None,
         ))
     return rows
 
@@ -1419,6 +1438,7 @@ def _view_table(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "Industry": df["industry"],
         "Exchange": df["exchange"],
         "Error": df["error"],
+        "Growth": df["growth_info"],
     })
     cfg = {
         "Ticker": st.column_config.TextColumn(width="small"),

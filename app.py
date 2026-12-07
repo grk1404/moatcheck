@@ -66,7 +66,7 @@ def render_technical_analysis():
     st.caption("Technical indicators for identifying potential entry and exit points")
     
     col1, col2, col3 = st.columns([2, 1, 1])
-    with col1: tech_ticker = st.text_input("Enter Stock Ticker for Technical Analysis:", "AAPL").upper()
+    with col1: tech_ticker = st.text_input("Enter Stock Ticker for Technical Analysis:", "MSFT").upper()
     with col2: tech_period = st.selectbox("Analysis Period:", ["1mo", "3mo", "6mo", "1y", "2y"], index=3)
     with col3: tech_analyze = st.button("📊 Analyze Technicals", type="primary", key="tech_analyze")
     
