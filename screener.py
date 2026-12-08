@@ -273,7 +273,9 @@ def _save_screener_cache(cache: dict[str, dict]) -> None:
     SCREENER_CACHE.parent.mkdir(parents=True, exist_ok=True)
     tmp = SCREENER_CACHE.with_suffix(f".{os.getpid()}.tmp")
     with _CACHE_LOCK:
-        tmp.write_text(json.dumps(cache), encoding="utf-8")
+        snapshot = dict(cache)
+        payload = json.dumps(snapshot)
+        tmp.write_text(payload, encoding="utf-8")
         tmp.replace(SCREENER_CACHE)
 
 
@@ -615,7 +617,7 @@ def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10
         score = big5.wonderfulness(time_horizon=time_horizon).overall
         
         # If the company is fundamentally poor, don't waste time valuing it or caching it. Skip saving this row entirely to save memory and cache space
-        if score < MIN_SCREENER_SCORE:
+        if score is None or score < MIN_SCREENER_SCORE:
             return None  
 
         current_eps = positive_eps(fin)
@@ -628,7 +630,7 @@ def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10
         _all_big5 = {"eps": big5.eps.values,"fcf": big5.fcf.values,"sales": big5.sales.values,"equity": big5.equity.values,"roic": big5.roic.values,}
 
         _growth_rate, _model_source = get_model_growth(fin, _all_big5)
-        print(f"DEBUG: {ticker} growth rate = {_growth_rate} ({_model_source}), time_horizon = {time_horizon}")
+        #print(f"DEBUG: {ticker} growth rate = {_growth_rate} ({_model_source}), time_horizon = {time_horizon}")
         
         # 2. Call the central router
         res = calculate_intrinsic_value(
@@ -828,10 +830,13 @@ def deep_analyze_batch(
         else:
             to_run.append(t)
 
+    cached_tickers = {r.ticker for r in from_cache}
     def _finish(rows_: list[ScreenerRow]) -> list[ScreenerRow]:
-        n = refresh_prices(rows_)
-        if n:
-            st.caption(f"💲 Refreshed latest prices for {n:,} stocks")
+        stale_cached = [r for r in rows_ if r.ticker in cached_tickers]
+        if stale_cached:
+            n = refresh_prices(stale_cached)
+            if n:
+                st.caption(f"💲 Refreshed latest prices for {n:,} cached stocks")
         rows_.sort(key=lambda r: (r.score is None, -(r.score or 0)))
         return rows_
 
@@ -859,11 +864,14 @@ def deep_analyze_batch(
         if since_save >= SAVE_EVERY:
             _save_screener_cache(new_cache)
             since_save = 0
-
+    
+    def _good_count() -> int:
+        return sum(1 for r in results if r.error is None)
+    
     def _show_live() -> None:
         good = sorted([r for r in results if r.error is None], key=lambda x: -(x.score or 0))
         if not good:
-            live_container.info(f"⏳ Waiting for first results... ({len(results)}/{total})")
+            live_container.info(f"⏳ Waiting for first results... ({_good_count()} good)")
             return
         df_live = pd.DataFrame([
             {
@@ -882,6 +890,8 @@ def deep_analyze_batch(
             use_container_width=True, hide_index=True, height=min(400, 25 * len(df_live) + 40),
         )
 
+
+    
     processed_count = 0
     def _record(row: ScreenerRow, out: list, label: str) -> None:
         nonlocal processed_count
@@ -892,7 +902,7 @@ def deep_analyze_batch(
         
         if processed_count % 5 == 0 or processed_count == total:
             progress_bar.progress(min(1, processed_count / total))
-            status_text.text(f"{label}: {processed_count}/{total} - Found {len(results)} good stocks (Last: {row.ticker})")
+            status_text.text(f"{label}: {processed_count}/{total} - Found {_good_count()} good stocks (Last: {row.ticker})")
         if show_live and live_container is not None and processed_count % 25 == 0:
             _show_live()
 
@@ -910,7 +920,7 @@ def deep_analyze_batch(
                         processed_count += 1
                         if processed_count % 5 == 0 or processed_count == total:
                             progress_bar.progress(min(1, processed_count / total))
-                            status_text.text(f"{label}: {processed_count}/{total} - Found {len(results)} good stocks (Skipped {t})")
+                            status_text.text(f"{label}: {processed_count}/{total} - Found {_good_count()} good stocks (Skipped {t})")
                 except Exception as e:
                     row = _error_row(t, e, transient=False)
                     _record(row, out, label)
@@ -933,7 +943,7 @@ def deep_analyze_batch(
                         processed_count += 1
                         if processed_count % 5 == 0 or processed_count == total:
                             progress_bar.progress(min(1, processed_count / total))
-                            status_text.text(f"{label}: {processed_count}/{total} - Found {len(results)} good stocks")
+                            status_text.text(f"{label}: {processed_count}/{total} - Found {_good_count()} good stocks")
 
     def _run_pass(batch: list[str], workers: int, label: str) -> list[ScreenerRow]:
         out: list[ScreenerRow] = []
@@ -955,7 +965,7 @@ def deep_analyze_batch(
             status_text.text(f"Retrying {len(retry)} tickers that hit a temporary SEC/Yahoo error...")
             time.sleep(5)
             results[:] = [r for r in results if not r.transient]
-            total = len(results) + len(retry)
+            total = _good_count() + len(retry)
             _run_pass(retry, max(2, max_workers // 5), "Retrying")
         if show_live and live_container is not None:
             _show_live()

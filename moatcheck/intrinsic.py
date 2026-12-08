@@ -61,14 +61,12 @@ def dcf_two_stage(
     """Two-stage DCF on free cash flow.
 
     Model:
-      Years 1..N:            FCF grows at `growth_rate` (capped at 20% — no company
-                             grows 30%+ forever, and analyst 5yr numbers routinely lie).
-      Years N+1..N+fade:     Growth linearly fades from `growth_rate` to `terminal_growth`.
+      Years 1..N:            FCF grows at `growth_rate` (clamped to MIN_GROWTH_RATE..MAX_GROWTH_RATE).
+      Years N+1..N+fade:     Growth linearly fades from `g_high` to `terminal_growth`.
       Year N+fade+1..inf:    Gordon growth model at `terminal_growth`.
-      Discount everything back at `discount_rate` (default 10% ≈ long-run equity return).
+      Discount everything back at `discount_rate`.
 
-    Returns None if FCF is non-positive (DCF is meaningless with negative cashflow —
-    show that transparently rather than fabricating a number).
+    Returns None if FCF is non-positive or shares_out is missing/non-positive.
     """
     if fcf_ttm is None or fcf_ttm <= 0:
         return None
@@ -77,46 +75,41 @@ def dcf_two_stage(
     if growth_rate is None:
         return None
 
-    # Cap growth to keep the model honest.
-    g_high = min(max(growth_rate, -0.05), MAX_GROWTH_RATE)
-    # --- FIX: Cap growth to keep the model honest ---    
-    if g_high < MIN_GROWTH_RATE:
-        g_high = MIN_GROWTH_RATE  # Minimum growth for DCF
-    if terminal_growth >= discount_rate:
-        # Gordon model diverges — clamp terminal to safely below discount rate.
-        terminal_growth = discount_rate - 0.005
-    if terminal_growth < 0.01:
-        terminal_growth = 0.01  # Minimum terminal growth
+    low_cap = min(MIN_GROWTH_RATE, MAX_GROWTH_RATE)
+    high_cap = max(MIN_GROWTH_RATE, MAX_GROWTH_RATE)
+    g_high = min(max(growth_rate, low_cap), high_cap)
+
+    r = max(discount_rate, 0.01)
+    tg = min(max(terminal_growth, 0.01), r - 0.005)
 
     cashflows = []
     fcf = fcf_ttm
 
-    for year in range(1, high_growth_years + 1):
+    for _ in range(1, high_growth_years + 1):
         fcf = fcf * (1 + g_high)
         cashflows.append(fcf)
 
     # Linear fade from g_high toward terminal_growth over `fade_years`.
     if fade_years > 0:
-        step = (g_high - terminal_growth) / (fade_years + 1)
+        step = (g_high - tg) / (fade_years + 1)
         for i in range(1, fade_years + 1):
             g = g_high - step * i
             fcf = fcf * (1 + g)
             cashflows.append(fcf)
 
     pv_operating = sum(
-        cf / ((1 + discount_rate) ** year) for year, cf in enumerate(cashflows, start=1)
+        cf / ((1 + r) ** year) for year, cf in enumerate(cashflows, start=1)
     )
 
-    terminal_fcf = cashflows[-1] * (1 + terminal_growth)
-    terminal_value = terminal_fcf / (discount_rate - terminal_growth)
-    pv_terminal = terminal_value / ((1 + discount_rate) ** len(cashflows))
+    terminal_fcf = cashflows[-1] * (1 + tg)
+    terminal_value = terminal_fcf / (r - tg)
+    pv_terminal = terminal_value / ((1 + r) ** len(cashflows))
 
     equity_value = pv_operating + pv_terminal
     fair = equity_value / shares_out
-     # --- FIX: Sanity check DCF result ---
-    # DCF value shouldn't exceed 10x current FCF per share
+
     fcf_per_share = fcf_ttm / shares_out
-    max_reasonable = fcf_per_share * MAX_FCF_MULTIPLE  # 30x FCF is reasonable max
+    max_reasonable = fcf_per_share * MAX_FCF_MULTIPLE
     if fair > max_reasonable:
         fair = max_reasonable
 
@@ -135,8 +128,8 @@ def dcf_two_stage(
             "growth_high": g_high,
             "high_growth_years": high_growth_years,
             "fade_years": fade_years,
-            "terminal_growth": terminal_growth,
-            "discount_rate": discount_rate,
+            "terminal_growth": tg,
+            "discount_rate": r,
             "margin_of_safety": mos,
         },
     )
@@ -243,19 +236,14 @@ def graham_formula(
     """Graham's revised (1974) intrinsic-value formula.
 
     V = EPS * (8.5 + 2g) * 4.4 / Y
-      - 8.5 = P/E for a no-growth company
-      - g   = expected annual growth (in whole-number percent)
-      - 4.4 = the AAA corporate bond yield when Graham published (1962)
-      - Y   = today's AAA corporate bond yield
     """
     if current_eps is None or current_eps <= 0:
         return None
-    if growth_rate is None:
+    if growth_rate is None or growth_rate < 0:
         return None
     if aaa_bond_yield is None or aaa_bond_yield <= 0:
         return None
 
-    # --- FIX: Cap growth at 30% ---
     growth_capped = min(growth_rate, MAX_GROWTH_RATE)
 
     growth_pct = growth_capped * 100
@@ -264,12 +252,10 @@ def graham_formula(
     if fair <= 0:
         return None
 
-    # --- FIX: Sanity check Graham Formula ---
-    # Shouldn't exceed 30x EPS
     max_fair = current_eps * MAX_PE_MULTIPLE
     if fair > max_fair:
         fair = max_fair
-        
+
     mos_price = fair * (1 - mos)
     verdict, upside = _verdict(current_price, fair, mos_price)
 
@@ -350,9 +336,9 @@ def buffett_dcf(
     if not fcf_ttm or fcf_ttm <= 0 or not shares_outstanding or shares_outstanding <= 0:
         return None
 
-    g = min(max(growth_rate or 0.0, 0.0), 0.20)
-    tg = terminal_growth
-    r = discount_rate
+    g = min(max(growth_rate or 0.0, 0.0), MAX_GROWTH_RATE)
+    r = max(discount_rate, 0.01)
+    tg = min(max(terminal_growth, 0.0), r - 0.005)
 
     pv = 0.0
     for year in range(1, 11):
@@ -388,5 +374,5 @@ def buffett_dcf(
             "growth_rate": g,
             "discount_rate": r,
             "terminal_growth": tg,
-        }        
+        },
     )

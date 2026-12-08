@@ -277,16 +277,23 @@ def render_analyzer() -> None:
     fin._analyst_growth_label_src = _analyst_growth_label_src    
 
     _eps_ttm_raw = float(fin.eps.iloc[-1]) if not fin.eps.empty else None
+    _headline_eps = getattr(fin, "headline_eps_ttm", None)
+    _latest_eps = (
+        float(_headline_eps)
+        if _headline_eps is not None and _headline_eps > 0
+        else _eps_ttm_raw
+    )
+
     _normalized_eps = None
     _normalized_years: list[int] = []
-    if _eps_ttm_raw is not None and _eps_ttm_raw <= 0 and not fin.eps.empty:
+    if _latest_eps is not None and _latest_eps <= 0 and not fin.eps.empty:
         positive_history = fin.eps[fin.eps > 0]
         if not positive_history.empty:
             _normalized_eps = float(positive_history.mean())
             _normalized_years = [int(y) for y in positive_history.index]
 
-    current_eps = _normalized_eps if _normalized_eps is not None else _eps_ttm_raw
-    eps_for_valuation = _normalized_eps if _normalized_eps is not None else _eps_ttm_raw
+    current_eps = _normalized_eps if _normalized_eps is not None else _latest_eps
+    eps_for_valuation = _normalized_eps if _normalized_eps is not None else _latest_eps
 
     if _normalized_eps is not None:
         yrs_txt = ", ".join(str(y) for y in _normalized_years)
@@ -301,10 +308,10 @@ def render_analyzer() -> None:
     def _valuation_growth_rate_label(mode: str) -> str:
         gap2 = "\u00A0" * 2
         gap4 = "\u00A0" * 4
-        if mode == _MODEL_MODE: return f"Model: lower of Big 5 & Analyst:{gap2}{_fmt_pct(_cached_model_growth) if _cached_model_growth is not None else 'n/a'}{gap4}{gap4}{gap4}{gap4}"
-        if mode == "Value conservative": return f"Value conservative:{gap2}{_fmt_pct(_moat_conservative_growth())}"
-        if mode == "Big 5 EPS growth": return f"Big 5 EPS growth (median 3,5,10 yrs):{gap2}{_fmt_pct(big5_eps_g) if big5_eps_g is not None else 'n/a'}{gap4}"
-        if mode == "Analyst 5Y growth": return f"Analyst 5Y growth:{gap2}{_fmt_pct(fin.analyst_5yr_growth) if fin.analyst_5yr_growth is not None else 'n/a'}"
+        if mode == _MODEL_MODE: return f"Model: Lower of EPS & Analyst:{gap2}{_fmt_pct(_cached_model_growth) if _cached_model_growth is not None else 'n/a'}{gap4}{gap4}{gap4}{gap4}"
+        if mode == "Value conservative": return f"Value Conservative:{gap2}{_fmt_pct(_moat_conservative_growth())}"
+        if mode == "Big 5 EPS growth": return f"Big 5 EPS (median 3,5,10 yrs):{gap2}{_fmt_pct(big5_eps_g) if big5_eps_g is not None else 'n/a'}{gap4}"
+        if mode == "Analyst 5Y growth": return f"Analyst 5Y Growth:{gap2}{_fmt_pct(fin.analyst_5yr_growth) if fin.analyst_5yr_growth is not None else 'n/a'}"
         if mode == "Custom": return "Custom"
         return mode
 
@@ -336,21 +343,33 @@ def render_analyzer() -> None:
     if val is None:
         # Determine if this is a custom input
         _is_custom = (selected_growth_mode == "Custom")
-        #st.write({"Selected mode": selected_growth_mode,"Actual growth passed to valuation": calc_growth,"Actual growth percentage": f"{calc_growth * 100:.6f}%" if calc_growth is not None else None,"Big5 EPS growth": big5_eps_g,"Model growth": _model_growth(),})
+        st.write({"Selected mode": selected_growth_mode,"Actual growth passed to valuation": calc_growth,"Actual growth percentage": f"{calc_growth * 100:.6f}%" if calc_growth is not None else None,"Big5 EPS growth": big5_eps_g,"Model growth": _model_growth(),})
+        print("\n" + "-" * 60)
+        print(f"[DEBUG analyzer.py] Ticker: {fin.ticker} | Data Source: {fin.data_source}")
+        print(f"  fin.eps series      :\n{fin.eps.tail(5)}")
+        print(f"  _eps_ttm_raw        : {_eps_ttm_raw}")
+        print(f"  headline_eps_ttm    : {getattr(fin, 'headline_eps_ttm', None)}")
+        print(f"  fin.pe_ratio_ttm    : {fin.pe_ratio_ttm}")
+        print(f"  fin.current_price   : {fin.current_price}")
+        print(f"  selected_growth_mode: {selected_growth_mode}")
+        print(f"  calc_growth         : {calc_growth} | _is_custom: {_is_custom}")
+        print(f"  big5_eps_g          : {big5_eps_g} | model_g: {_cached_model_growth}")
+        print(f"  discount_rate       : {st.session_state.get('valuation_discount_rate', 0.15)}")
+        print("-" * 60)
         val_res = calculate_intrinsic_value(
-                    current_eps=_eps_ttm_raw,
-                    fcf_ttm=float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None,
-                    shares_outstanding=fin.shares_outstanding,
-                    book_value_per_share=fin.book_value_per_share,
-                    dividend_yield=fin.dividend_yield,
-                    current_price=fin.current_price,
-                    growth_rate=calc_growth,
-                    historical_pe=fin.pe_ratio_ttm,
-                    discount_rate=st.session_state.get("valuation_discount_rate", 0.15),
-                    mos=st.session_state.get("valuation_mos_pct", 50) / 100.0,
-                    valuation_method="model",
-                    big5_values=_all_big5,
-                    is_custom_growth=_is_custom,)
+            current_eps=eps_for_valuation,
+            fcf_ttm=float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None,
+            shares_outstanding=fin.shares_outstanding,
+            book_value_per_share=fin.book_value_per_share,
+            dividend_yield=fin.dividend_yield,
+            current_price=fin.current_price,
+            growth_rate=calc_growth,
+            historical_pe=fin.pe_ratio_ttm,
+            discount_rate=st.session_state.get("valuation_discount_rate", 0.15),
+            mos=st.session_state.get("valuation_mos_pct", 50) / 100.0,
+            valuation_method="model",
+            big5_values=_all_big5,
+            is_custom_growth=_is_custom,)
         
         # Check if it's the Model path (Value Price) or the Median path (DCF/Fallback)
         if val_res["details"] and "Value Price" in val_res["details"]:
@@ -555,9 +574,12 @@ def render_analyzer() -> None:
     if val:
         _src_label = {_MODEL_MODE: "model", "Value conservative": "conservative", "Custom": "custom", "Big 5 EPS growth": "Big 5 EPS", "Analyst 5Y growth": "analyst"}.get(st.session_state.get("valuation_calculated_mode"), val.growth_source)
         v1.markdown(f'<div style="font-size:0.850rem; color:#ACE1AF; white-space:nowrap; overflow:visible;">Growth used: {val.growth_rate * 100:.1f}% ({_src_label})</div>', unsafe_allow_html=True)
-    # Show a clear warning if the Median fallback was triggered
-    if val and getattr(val, "growth_source", "").startswith("Runway Check"):
-        st.info("ℹ️ **Negative EPS Detected:** Because this company has negative current earnings, the app automatically bypassed the 10-year EPS compounding model. The valuation shown is based on a median of **Cash Flow (DCF) and Buffett DCF** models, which provide a more accurate picture for turnaround stories and high-growth biotech.")
+    # Show a clear info banner if the Median fallback was triggered
+    _g_src = getattr(val, "growth_source", "") if val else ""
+    if _g_src == "Runway Check (Negative EPS -> Median)":
+        st.info("ℹ️ **Negative Current EPS Detected:** Because this company has negative current earnings, the app bypassed the 10-year EPS compounding model and used a median of **Cash Flow (DCF) and Buffett DCF** models instead.")
+    elif _g_src.startswith("Runway Check"):
+        st.info("ℹ️ **Non-Positive Growth Rate Selected:** Because the selected growth rate is 0% or negative, the app bypassed the 10-year EPS compounding model and used a median of **Cash Flow (DCF) and Buffett DCF** models instead.")
     v2.metric("Margin of Safety (MOS) Buy Price", _fmt_money(val.mos_price, fin.exchange, fin.ticker) if val else "n/a")
     v3.metric("Current Price", _fmt_money(fin.current_price, fin.exchange, fin.ticker))
     _render_verdict_cell(v4, v_verdict, v_detail, v_color)
@@ -589,6 +611,7 @@ def render_analyzer() -> None:
         with col_input:
             st.number_input(
                 "Custom %",
+                value=10,
                 key="custom_growth_rate",
                 min_value=1,
                 max_value=100,
@@ -665,25 +688,9 @@ def render_analyzer() -> None:
             _big5_g_txt = _fmt_pct(_model_g)
             _analyst_g_txt = _fmt_pct(fin.analyst_5yr_growth)
             _hist_pe_txt = f"{fin.pe_ratio_ttm:.1f}" if fin.pe_ratio_ttm else "no data"
-
-            _is_custom = selected_growth_mode == "Custom"
-            _g_stage1 = min(val.growth_rate, 1.0) if _is_custom else min(val.growth_rate, 0.20)
-            _g_stage2 = (_g_stage1 if val.horizon_years <= 5 else 0.08) if not _is_custom else (
-                _g_stage1 if val.horizon_years <= 5 else min(val.growth_rate * 0.5, 0.25)
-            )
-            _pe_from_growth = _g_stage2 * 100 * 2
+            _pe_from_growth = val.growth_rate * 100 * 2
             _mos_pct_int = int(round(100 * (1 - val.mos_price / val.value_price))) if val.value_price else 50
             _source_txt = val.growth_source or selected_growth_mode
-
-            _stage1_years = min(5, val.horizon_years)
-            _stage2_years = max(0, val.horizon_years - _stage1_years)
-            if _stage2_years > 0:
-                _eps_formula_line = (
-                    f"= {val.current_eps:.2f} × (1 + {_g_stage1:.4f})^{_stage1_years} "
-                    f"× (1 + {_g_stage2:.4f})^{_stage2_years} (with an 8% annual fade in years 6–10)"
-                )
-            else:
-                _eps_formula_line = f"= {val.current_eps:.2f} × (1 + {_g_stage1:.4f})^{val.horizon_years}"
 
             st.markdown(f"""
 **Step 1 — Growth rate (from the selected source; "Model" uses the lower of Big 5 & analyst)**
@@ -691,14 +698,13 @@ def render_analyzer() -> None:
 - Analyst growth: **{_analyst_g_txt}**
 - Selected / used: **{_fmt_pct(val.growth_rate)}** *(source: `{_source_txt}`; "Value conservative" fixes this at 15%)*
 
-**Step 2 — Estimate future P/E (capped at 25x; uses the lower of historical P/E and 2 × stage-2 growth)**
+**Step 2 — Estimate future P/E (Rule #1 uses the lower of historical P/E and 2 × growth rate)**
 - Historical TTM P/E: **{_hist_pe_txt}**
-- 2 × stage-2 growth rate ({_g_stage2 * 100:.1f}%): **{_pe_from_growth:.1f}**
+- 2 × growth rate ({val.growth_rate * 100:.1f}%): **{_pe_from_growth:.1f}**
 - Chosen future P/E: **{val.future_pe:.2f}**
 
-**Step 3 — Project EPS {val.horizon_years} years forward (Stage 1 capped at 20% unless Custom, then faded to 8% for years 6–10)**
-- Years 1–{_stage1_years} grow at **{_g_stage1 * 100:.1f}%/yr**, then fade to **{_g_stage2 * 100:.1f}%/yr** (8% standard fade) for remaining years so hyper-growth isn't assumed forever.
-- {_eps_formula_line}
+**Step 3 — Project EPS {val.horizon_years} years forward (Rule #1 single-stage compounding)**
+- = {val.current_eps:.2f} × (1 + {val.growth_rate:.4f})^{val.horizon_years}
 - = **{val.future_eps:.2f}**
 
 **Step 4 — Future stock price**
@@ -706,12 +712,12 @@ def render_analyzer() -> None:
 - = {val.future_eps:.2f} × {val.future_pe:.2f}
 - = **{_fmt_money(val.future_price, fin.exchange, fin.ticker)}**
 
-**Step 5 — Discount back to today at {_fmt_pct(val.discount_rate)} (Buffett's required return)**
+**Step 5 — Discount back to today at {_fmt_pct(val.discount_rate)} (MARR)**
 - Future price ÷ (1 + {val.discount_rate:.2f})^{val.horizon_years}
 - = **{_fmt_money(val.value_price, fin.exchange, fin.ticker)}**  ← *Value Price*
 
 **Step 6 — Apply {_mos_pct_int}% Margin of Safety**
-- value × {1 - _mos_pct_int/100:.2f}
+- Value Price × {1 - _mos_pct_int / 100:.2f}
 - = **{_fmt_money(val.mos_price, fin.exchange, fin.ticker)}**  ← *MOS Buy Price*
 """.strip())
 
@@ -769,7 +775,7 @@ def render_analyzer() -> None:
     _fcf_ttm_for_dcf = float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None
     _growth_for_intrinsic = big5_eps_g if big5_eps_g is not None else fin.analyst_5yr_growth
     
-    val_res = calculate_intrinsic_value(current_eps=_eps_ttm_raw,
+    val_res = calculate_intrinsic_value(current_eps=eps_for_valuation,
                                         fcf_ttm=_fcf_ttm_for_dcf, shares_outstanding=fin.shares_outstanding,
                                         book_value_per_share=fin.book_value_per_share, dividend_yield=fin.dividend_yield,
                                         current_price=fin.current_price, growth_rate=_growth_for_intrinsic,
