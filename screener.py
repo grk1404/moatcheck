@@ -129,7 +129,7 @@ def _skip_non_operating(
         
     return False
 
-MIN_SCREENER_SCORE = 5.0   # Global floor: anything below this is dropped and never cached
+MIN_SCREENER_SCORE = 3.0   # Global floor: anything below this is dropped and never cached
 MIN_MARKET_CAP = 500_000_000 # $500M: Drops micro-caps, OTC shells, and pump-and-dumps
 
 def _fetch_meta(sym: str) -> dict:

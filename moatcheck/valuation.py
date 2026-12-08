@@ -137,13 +137,18 @@ def value_price(
     mos: float = 0.5,
     discount: float = 0.15,
     years: int = 10,
+    is_custom: bool = False,
 ) -> ValuationResult | None:
     """Guardrail 1: EPS compounding with fade and P/E caps."""
     if current_eps is None or current_eps <= 0:
         return None
 
-    # Cap stage 1 growth at 20%
-    g_stage1 = min(growth, 0.20)
+    # Cap stage 1 growth at 20% ONLY if it's NOT a custom input
+    if is_custom:
+        g_stage1 = growth
+    else:
+        g_stage1 = min(growth, 0.20)
+    
     # Fade to 8% for years 6-10
     g_stage2 = 0.08 if years > 5 else g_stage1
     
@@ -217,17 +222,27 @@ def debt_to_fcf(long_term_debt: float | None, fcf_ttm: float | None) -> float | 
 # ============================================================
 
 def calculate_median_valuation(
-    current_eps: float | None, fcf_ttm: float | None, shares_outstanding: float | None,
-    book_value_per_share: float | None, dividend_yield: float | None, current_price: float | None,
-    growth_rate: float | None, historical_pe: float | None = None, terminal_growth: float = 0.025,
-    aaa_bond_yield: float = 0.045, discount_rate: float = 0.15, mos: float = 0.5, **kwargs,
+    current_eps: float | None,
+    fcf_ttm: float | None,
+    shares_outstanding: float | None,
+    book_value_per_share: float | None,
+    dividend_yield: float | None,
+    current_price: float | None,
+    growth_rate: float | None,
+    historical_pe: float | None = None,
+    terminal_growth: float = 0.025,
+    aaa_bond_yield: float = 0.045,
+    discount_rate: float = 0.15,
+    mos: float = 0.5,
+    **kwargs,
 ) -> dict:
-    """Calculates the 5 standard valuation methods and returns the median."""
+    """Calculates the standard valuation methods and returns the median. 
+    Skips EPS-based models if EPS is negative."""
     vals = []
     details = {}
 
-    if current_eps and growth_rate:
-        # 1. DCF
+    if growth_rate:
+        # 1. DCF (Always run if we have FCF)
         if fcf_ttm is not None and fcf_ttm > 0 and shares_outstanding:
             dcf = dcf_two_stage(
                 fcf_ttm=fcf_ttm, shares_out=shares_outstanding, current_price=current_price,
@@ -238,16 +253,7 @@ def calculate_median_valuation(
                 vals.append(("DCF", dcf.fair_value))
                 details["DCF"] = dcf
 
-        # 2. Peter Lynch
-        lynch = peter_lynch_fair(
-            current_eps=current_eps, growth_rate=growth_rate,
-            dividend_yield=dividend_yield, current_price=current_price, mos=mos,
-        )
-        if lynch and lynch.fair_value:
-            vals.append(("Lynch", lynch.fair_value))
-            details["Lynch"] = lynch
-
-        # 3. Buffett DCF
+        # 2. Buffett DCF (Always run if we have FCF)
         b_dcf = buffett_dcf(
             fcf_ttm=fcf_ttm, shares_outstanding=shares_outstanding,
             current_price=current_price, growth_rate=growth_rate,
@@ -257,23 +263,34 @@ def calculate_median_valuation(
             vals.append(("Buffett DCF", b_dcf.fair_value))
             details["Buffett DCF"] = b_dcf
 
-        # 4. Graham Formula
-        gf = graham_formula(
-            current_eps=current_eps, growth_rate=growth_rate,
-            current_price=current_price, aaa_bond_yield=aaa_bond_yield, mos=mos,
-        )
-        if gf and gf.fair_value:
-            vals.append(("Graham F", gf.fair_value))
-            details["Graham F"] = gf
+        # 3. EPS-Based Methods (ONLY run if current_eps is positive)
+        if current_eps and current_eps > 0:
+            # Peter Lynch
+            lynch = peter_lynch_fair(
+                current_eps=current_eps, growth_rate=growth_rate,
+                dividend_yield=dividend_yield, current_price=current_price, mos=mos,
+            )
+            if lynch and lynch.fair_value:
+                vals.append(("Lynch", lynch.fair_value))
+                details["Lynch"] = lynch
 
-        # 5. PEG
-        peg = peg_fair_value(
-            current_eps=current_eps, growth_rate=growth_rate,
-            current_price=current_price, mos=mos,
-        )
-        if peg and peg.fair_value:
-            vals.append(("PEG", peg.fair_value))
-            details["PEG"] = peg
+            # Graham Formula
+            gf = graham_formula(
+                current_eps=current_eps, growth_rate=growth_rate,
+                current_price=current_price, aaa_bond_yield=aaa_bond_yield, mos=mos,
+            )
+            if gf and gf.fair_value:
+                vals.append(("Graham F", gf.fair_value))
+                details["Graham F"] = gf
+
+            # PEG
+            peg = peg_fair_value(
+                current_eps=current_eps, growth_rate=growth_rate,
+                current_price=current_price, mos=mos,
+            )
+            if peg and peg.fair_value:
+                vals.append(("PEG", peg.fair_value))
+                details["PEG"] = peg
 
     if len(vals) >= 2:
         intrinsic = statistics.median(v for _, v in vals)
@@ -303,15 +320,20 @@ def calculate_eps_growth_valuation(
     if not current_eps or current_eps <= 0 or not growth_rate:
         return {"intrinsic_value": None, "method": "No EPS/Growth", "details": {}, "mos_price": None}
 
+    # Check if this is a custom growth input
+    is_custom = kwargs.get("is_custom_growth", False)
+
     val = value_price(
         current_eps=current_eps,
         growth=growth_rate,
         historical_pe=historical_pe,
         discount=discount_rate,
-        mos=mos
+        mos=mos,
+        is_custom=is_custom,
     )
     
     if val and val.value_price:
+        val.growth_source = "Custom growth" if is_custom else "EPS Growth"
         return {"intrinsic_value": val.value_price, "method": "EPS Growth Valuation", "details": {"Value Price": val}, "mos_price": val.mos_price}
     
     return {"intrinsic_value": None, "method": "Model Failed", "details": {}, "mos_price": None}
@@ -334,6 +356,8 @@ def calculate_intrinsic_value(
     # 1. Fallback Chain
     if final_growth is None:
         final_growth, growth_source = run_fallback_chain(big5_values)
+    else:
+        growth_source = "Direct (EPS/Analyst)"
         
     if growth_source.endswith("Fallback"):
         print(f"🔄 FALLBACK TRIGGERED: {growth_source} used. Rate: {final_growth * 100:.1f}%")
@@ -360,7 +384,8 @@ def calculate_intrinsic_value(
             current_eps=current_eps, fcf_ttm=fcf_ttm, shares_outstanding=shares_outstanding,
             book_value_per_share=book_value_per_share, dividend_yield=dividend_yield,
             current_price=current_price, growth_rate=final_growth,
-            discount_rate=discount_rate, mos=mos, **kwargs
+            discount_rate=discount_rate, mos=mos,            
+            **kwargs
         )
     else:
         raise ValueError(f"Unknown valuation_method: {valuation_method}.")

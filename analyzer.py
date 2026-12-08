@@ -334,10 +334,9 @@ def render_analyzer() -> None:
         calc_growth = get_ui_growth_rate(mode=selected_growth_mode, fin=fin, big5_values=_all_big5, custom_pct=float(st.session_state.get("custom_growth_rate", 0) or 0))
     
     if val is None:
-        
-            
+        # Determine if this is a custom input
+        _is_custom = (selected_growth_mode == "Custom")
         #st.write({"Selected mode": selected_growth_mode,"Actual growth passed to valuation": calc_growth,"Actual growth percentage": f"{calc_growth * 100:.6f}%" if calc_growth is not None else None,"Big5 EPS growth": big5_eps_g,"Model growth": _model_growth(),})
-
         val_res = calculate_intrinsic_value(
                     current_eps=_eps_ttm_raw,
                     fcf_ttm=float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None,
@@ -350,7 +349,8 @@ def render_analyzer() -> None:
                     discount_rate=st.session_state.get("valuation_discount_rate", 0.15),
                     mos=st.session_state.get("valuation_mos_pct", 50) / 100.0,
                     valuation_method="model",
-                    big5_values=_all_big5)
+                    big5_values=_all_big5,
+                    is_custom_growth=_is_custom,)
         
         # Check if it's the Model path (Value Price) or the Median path (DCF/Fallback)
         if val_res["details"] and "Value Price" in val_res["details"]:
@@ -555,6 +555,9 @@ def render_analyzer() -> None:
     if val:
         _src_label = {_MODEL_MODE: "model", "Value conservative": "conservative", "Custom": "custom", "Big 5 EPS growth": "Big 5 EPS", "Analyst 5Y growth": "analyst"}.get(st.session_state.get("valuation_calculated_mode"), val.growth_source)
         v1.markdown(f'<div style="font-size:0.850rem; color:#ACE1AF; white-space:nowrap; overflow:visible;">Growth used: {val.growth_rate * 100:.1f}% ({_src_label})</div>', unsafe_allow_html=True)
+    # Show a clear warning if the Median fallback was triggered
+    if val and getattr(val, "growth_source", "").startswith("Runway Check"):
+        st.info("ℹ️ **Negative EPS Detected:** Because this company has negative current earnings, the app automatically bypassed the 10-year EPS compounding model. The valuation shown is based on a median of **Cash Flow (DCF) and Buffett DCF** models, which provide a more accurate picture for turnaround stories and high-growth biotech.")
     v2.metric("Margin of Safety (MOS) Buy Price", _fmt_money(val.mos_price, fin.exchange, fin.ticker) if val else "n/a")
     v3.metric("Current Price", _fmt_money(fin.current_price, fin.exchange, fin.ticker))
     _render_verdict_cell(v4, v_verdict, v_detail, v_color)
@@ -629,7 +632,7 @@ def render_analyzer() -> None:
                 "Discount rate",
                 options=discount_options,
                 index=discount_options.index(_prev_disc),
-                format_func=lambda r: _DISCOUNT_LABELS.get(r, f"{r * 100:.0f}%"),                
+                format_func=lambda r: _DISCOUNT_LABELS.get(r, f"{r * 100:.0f}%"), 
                 key="valuation_discount_select",
             )
         with col_mos:
@@ -642,36 +645,60 @@ def render_analyzer() -> None:
                 key="valuation_mos_slider",
             )
 
-        selected_mos = selected_mos_pct / 100.0
-
-    if revalue_button or selected_discount != _prev_disc or selected_mos_pct != _prev_mos_pct:
+    _current_inputs = (
+        selected_growth_mode,
+        st.session_state.get("custom_growth_rate"),
+        selected_discount,
+        selected_mos_pct,
+    )
+    if st.session_state.get("_last_valuation_inputs") != _current_inputs or revalue_button:
+        st.session_state["_last_valuation_inputs"] = _current_inputs
         st.session_state["valuation_discount_rate"] = selected_discount
         st.session_state["valuation_mos_pct"] = selected_mos_pct
         st.session_state["valuation_growth_result"] = None
-        st.rerun()
+        if revalue_button:
+            st.rerun()
 
     if val is not None:
         with st.expander("How the value Price was calculated"):
-            _model_growth, _ = get_model_growth(fin, _all_big5)
-            _big5_g_txt = _fmt_pct(_model_growth)
+            _model_g, _ = get_model_growth(fin, _all_big5)
+            _big5_g_txt = _fmt_pct(_model_g)
             _analyst_g_txt = _fmt_pct(fin.analyst_5yr_growth)
             _hist_pe_txt = f"{fin.pe_ratio_ttm:.1f}" if fin.pe_ratio_ttm else "no data"
-            _default_pe = val.growth_rate * 100 * 2
+
+            _is_custom = selected_growth_mode == "Custom"
+            _g_stage1 = min(val.growth_rate, 1.0) if _is_custom else min(val.growth_rate, 0.20)
+            _g_stage2 = (_g_stage1 if val.horizon_years <= 5 else 0.08) if not _is_custom else (
+                _g_stage1 if val.horizon_years <= 5 else min(val.growth_rate * 0.5, 0.25)
+            )
+            _pe_from_growth = _g_stage2 * 100 * 2
             _mos_pct_int = int(round(100 * (1 - val.mos_price / val.value_price))) if val.value_price else 50
+            _source_txt = val.growth_source or selected_growth_mode
+
+            _stage1_years = min(5, val.horizon_years)
+            _stage2_years = max(0, val.horizon_years - _stage1_years)
+            if _stage2_years > 0:
+                _eps_formula_line = (
+                    f"= {val.current_eps:.2f} × (1 + {_g_stage1:.4f})^{_stage1_years} "
+                    f"× (1 + {_g_stage2:.4f})^{_stage2_years} (with an 8% annual fade in years 6–10)"
+                )
+            else:
+                _eps_formula_line = f"= {val.current_eps:.2f} × (1 + {_g_stage1:.4f})^{val.horizon_years}"
+
             st.markdown(f"""
-**Step 1 — Growth rate (from the source selected above; not capped). The default "Model" option uses the lower of the Big 5 and analyst rates**
+**Step 1 — Growth rate (from the selected source; "Model" uses the lower of Big 5 & analyst)**
 - Big 5 EPS growth (median of the 10/5/3-year windows): **{_big5_g_txt}**
 - Analyst growth: **{_analyst_g_txt}**
-- Used: **{_fmt_pct(val.growth_rate)}** *(source: {val.growth_source}; "Value conservative" fixes this at 15%)*
+- Selected / used: **{_fmt_pct(val.growth_rate)}** *(source: `{_source_txt}`; "Value conservative" fixes this at 15%)*
 
-**Step 2 — Estimate future P/E (the lower of two)**
+**Step 2 — Estimate future P/E (capped at 25x; uses the lower of historical P/E and 2 × stage-2 growth)**
 - Historical TTM P/E: **{_hist_pe_txt}**
-- 2 × growth rate: **{_default_pe:.1f}**
+- 2 × stage-2 growth rate ({_g_stage2 * 100:.1f}%): **{_pe_from_growth:.1f}**
 - Chosen future P/E: **{val.future_pe:.2f}**
 
-**Step 3 — Project EPS 10 years forward**
-- Current EPS × (1 + growth)^10
-- = {val.current_eps:.2f} × (1 + {val.growth_rate:.4f})^10
+**Step 3 — Project EPS {val.horizon_years} years forward (Stage 1 capped at 20% unless Custom, then faded to 8% for years 6–10)**
+- Years 1–{_stage1_years} grow at **{_g_stage1 * 100:.1f}%/yr**, then fade to **{_g_stage2 * 100:.1f}%/yr** (8% standard fade) for remaining years so hyper-growth isn't assumed forever.
+- {_eps_formula_line}
 - = **{val.future_eps:.2f}**
 
 **Step 4 — Future stock price**
@@ -689,7 +716,7 @@ def render_analyzer() -> None:
 """.strip())
 
     st.markdown("#### DCF Method Valuation")
-    st.caption("Discounted Cash Flow — projects free cash flow forward and discounts it back to today. Adjust the two assumptions below; only this section reacts to the sliders.")
+    st.caption("Discounted Cash Flow — projects free cash flow forward and discounts it back to today. Adjust the two assumptions below; only this section reacts to the sliders. Note:DCF growth is capped at a maximum of 30% to prevent unrealistic valuations.")
     dcf_col1, dcf_col2 = st.columns(2)
     with dcf_col1: dcf_discount = st.slider("DCF discount rate", min_value=6.0, max_value=15.0, value=10.0, step=0.5, format="%.1f%%", help="Required annual return.", key="dcf_discount_slider") / 100
     with dcf_col2: dcf_terminal = st.slider("DCF terminal growth", min_value=0.0, max_value=4.0, value=2.5, step=0.5, format="%.1f%%", help="Perpetual growth rate after the fade period.", key="dcf_terminal_slider") / 100
