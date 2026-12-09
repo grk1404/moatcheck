@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import statistics
 import math
-
+import sys
 from .intrinsic import dcf_two_stage, peter_lynch_fair, graham_formula, peg_fair_value, buffett_dcf
 
 @dataclass
@@ -129,8 +129,67 @@ def run_fallback_chain(big5_values: dict | None) -> tuple[float | None, str]:
 # ============================================================
 # 2. CORE VALUATION MATH
 # ============================================================
-
 def value_price(
+    current_eps: float,
+    growth: float,
+    historical_pe: float | None,
+    mos: float = 0.5,
+    discount: float = 0.15,
+    years: int = 10,
+    max_pe: float | None = None,
+    is_custom: bool = False,
+) -> ValuationResult | None:
+    """Authentic Phil Town Rule #1 Sticker Price & Margin of Safety calculation."""
+    if current_eps is None or current_eps <= 0:
+        return None
+    if growth is None or growth <= 0:
+        return None
+
+    # 1. Compound current EPS at constant growth rate for `years` (default 10)
+    future_eps = current_eps * ((1.0 + growth) ** years)
+
+    # 2. Future P/E = min(historical P/E, 2 * growth_rate_pct)
+    # Optional `max_pe` cap (None = pure Rule #1 with no arbitrary ceiling)
+    default_pe = (growth * 100.0) * 2.0
+    pe_candidates = [default_pe]
+    if historical_pe is not None and historical_pe > 0:
+        pe_candidates.append(historical_pe)
+    if max_pe is not None and max_pe > 0:
+        pe_candidates.append(max_pe)
+
+    future_pe = min(pe_candidates)
+
+    # 3. Future Price -> Discount back at MARR (default 15%) -> Apply MOS
+    future_price = future_eps * future_pe
+    value = future_price / ((1.0 + discount) ** years)
+    mos_price = value * (1.0 - mos)
+
+    # print("\n" + "=" * 60)
+    # print("[DEBUG value_price()]")
+    # print(f"  current_eps    : {current_eps}")
+    # print(f"  raw growth     : {growth} ({growth*100:.2f}%) | is_custom: {is_custom}")
+    # print(f"  future_eps     : {future_eps:.4f}")
+    # print(f"  historical_pe  : {historical_pe} | default_pe (2*g2): {default_pe:.2f} | cap: {MAX_PE_RATIO}")
+    # print(f"  future_pe used : {future_pe:.2f}")
+    # print(f"  future_price   : {future_price:.2f}")
+    # print(f"  discount_rate  : {discount*100:.2f}% | years: {years}")
+    # print(f"  value_price    : {value:.2f} | mos_price: {mos_price:.2f}")
+    # print("=" * 60 + "\n")
+
+    return ValuationResult(
+        current_eps=current_eps,
+        growth_rate=growth,
+        future_pe=future_pe,
+        future_eps=future_eps,
+        future_price=future_price,
+        value_price=value,
+        mos_price=mos_price,
+        discount_rate=discount,
+        horizon_years=years,
+        growth_source="",  # Set by router
+    )
+
+def value_price_fade(
     current_eps: float,
     growth: float,
     historical_pe: float | None,
@@ -170,6 +229,19 @@ def value_price(
     future_price = future_eps * future_pe
     value = future_price / ((1 + discount) ** years)
     mos_price = value * (1 - mos)
+
+    print("\n" + "=" * 60)
+    print("[DEBUG value_price()]")
+    print(f"  current_eps    : {current_eps}")
+    print(f"  raw growth     : {growth} ({growth*100:.2f}%) | is_custom: {is_custom}")
+    print(f"  g_stage1 (1-5) : {g_stage1*100:.2f}% | g_stage2 (6-10): {g_stage2*100:.2f}%")
+    print(f"  future_eps     : {future_eps:.4f}")
+    print(f"  historical_pe  : {historical_pe} | default_pe (2*g2): {default_pe:.2f} | cap: {MAX_PE_RATIO}")
+    print(f"  future_pe used : {future_pe:.2f}")
+    print(f"  future_price   : {future_price:.2f}")
+    print(f"  discount_rate  : {discount*100:.2f}% | years: {years}")
+    print(f"  value_price    : {value:.2f} | mos_price: {mos_price:.2f}")
+    print("=" * 60 + "\n")
 
     return ValuationResult(
         current_eps=current_eps,
@@ -363,13 +435,21 @@ def calculate_intrinsic_value(
         print(f"🔄 FALLBACK TRIGGERED: {growth_source} used. Rate: {final_growth * 100:.1f}%")
 
     # 2. Runway Check (Guardrail 3)
-    # If EPS growth is negative, or EPS is missing, force the Median (DCF) path.
-    raw_eps_med = eps_median_growth(big5_values.get("eps", {}) if big5_values else {})
-    is_special_situation = (current_eps is None or current_eps <= 0 or (raw_eps_med is not None and raw_eps_med <= 0))
-    
-    if valuation_method == "model" and is_special_situation:
+    # Only bypass the Rule #1 EPS compounding model if current EPS is negative/missing
+    # or the selected growth rate itself is non-positive.
+    has_negative_eps = current_eps is None or current_eps <= 0
+    if isinstance(final_growth, tuple):
+        final_growth = final_growth[0] if final_growth else None
+    has_non_positive_growth = final_growth is None or final_growth <= 0
+
+    if valuation_method == "model" and (has_negative_eps or has_non_positive_growth):
         valuation_method = "median"
-        growth_source = "Runway Check (Negative EPS -> Median)"
+        if has_negative_eps:
+            growth_source = "Runway Check (Negative EPS -> Median)"
+        else:
+            growth_source = "Runway Check (Non-Positive Growth -> Median)"
+
+    #print(f"[DEBUG router] method={valuation_method}, final_growth={final_growth}, source={growth_source}, current_eps={current_eps}, kwargs={kwargs}")
 
     # 3. Route
     if valuation_method == "median":
@@ -379,6 +459,8 @@ def calculate_intrinsic_value(
             current_price=current_price, growth_rate=final_growth,
             discount_rate=discount_rate, mos=mos, **kwargs
         )
+        if not isinstance(res, dict) or res.get("intrinsic_value") is None:
+            print(f"[NOMODEL-RES] branch={valuation_method!r}, res={res!r}", file=sys.stdout, flush=True)
     elif valuation_method == "model":
         res = calculate_eps_growth_valuation(
             current_eps=current_eps, fcf_ttm=fcf_ttm, shares_outstanding=shares_outstanding,
@@ -387,8 +469,16 @@ def calculate_intrinsic_value(
             discount_rate=discount_rate, mos=mos,            
             **kwargs
         )
+        if not isinstance(res, dict) or res.get("intrinsic_value") is None:
+            print(f"[NOMODEL-RES] branch={valuation_method!r}, res={res!r}", file=sys.stdout, flush=True)
     else:
         raise ValueError(f"Unknown valuation_method: {valuation_method}.")
+
+    print(
+        f"[NOMODEL-ROUTE] method={valuation_method!r}, source={growth_source!r}, "
+        f"eps={current_eps!r}, growth={final_growth!r}, fcf={fcf_ttm!r}, bvps={book_value_per_share!r}",
+        file=sys.stdout,
+        flush=True,)
 
     res["growth_source"] = growth_source
     return res

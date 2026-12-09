@@ -3,14 +3,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
+
 import pandas as pd
 import streamlit as st
-import json
 from datetime import datetime
 import json
 import statistics
 from pathlib import Path
 from moatcheck.valuation import get_model_growth, calculate_intrinsic_value
+import sys
+import traceback
 
 DATA_DIR = Path("data")
 # Look for any of these in priority order; first one that exists wins.
@@ -548,92 +550,118 @@ def _render_top_movers(df: pd.DataFrame) -> None:
             st.caption("No losers today.")
 
 def _render_bargain_buys(df: pd.DataFrame, signals: dict) -> None:
-    """Scan positions for stocks trading significantly below their Intrinsic Value."""
+    """Scan positions for stocks trading at least 10% below their Intrinsic Value."""
     if not signals:
         return
 
-    # 1. Aggregate holdings by symbol so a stock held in 2 accounts only shows up once
-    agg = df.groupby("Symbol").agg({
+    priced = df[df["Last price"].notna() & (pd.to_numeric(df["Last price"], errors="coerce") > 0)]
+    if priced.empty:
+        return
+
+    agg = priced.groupby("Symbol", as_index=False).agg({
         "Last price": "first",
-        "Description": "first"
-    }).reset_index()
+        "Description": "first",
+    })
 
     bargains = []
     for _, r in agg.iterrows():
-        sym = str(r["Symbol"])
+        sym = str(r["Symbol"]).strip().upper()
         if len(sym) > 5 or not sym.isalpha():
             continue
-            
+
         sig = signals.get(sym, {}) or {}
         intrinsic = sig.get("intrinsic_value")
-        price = r["Last price"]
-        
-        if intrinsic and price and intrinsic > 0 and price == price:
-            # Calculate the discount (how much below fair value)
-            discount = (intrinsic - price) / intrinsic
-            
-            # Flag if trading at least 15% below Intrinsic Value
-            if discount >= 0.15:
-                # Determine the tier based on the Stock Analyzer logic
-                if discount >= 0.50:
+        price = float(r["Last price"])
+
+        if (
+            intrinsic is not None
+            and intrinsic == intrinsic
+            and intrinsic > 0
+            and price == price
+            and price > 0
+        ):
+            pct_discount = (intrinsic - price) / intrinsic
+            discount = round(pct_discount * 100)
+
+            # Flag if trading at least 10% below Intrinsic Value
+            if discount >= 10:
+                if discount >= 50:
                     tier = "BARGAIN BUY"
-                    color = "#00E676" # Bright green
-                    bg = "rgba(0, 230, 118, 0.15)"
-                elif discount >= 0.30:
+                    accent = "#00E676"
+                    bg = "rgba(0, 230, 118, 0.28)"
+                    text_color = "#E8FFF3"
+                elif discount >= 30:
                     tier = "DEEP DISCOUNT"
-                    color = "#4CAF50" # Green
-                    bg = "rgba(76, 175, 80, 0.15)"
-                else:
+                    accent = "#26C6DA"
+                    bg = "rgba(0, 188, 212, 0.28)"
+                    text_color = "#E0FAFF"
+                elif discount >= 15:
                     tier = "BUY ZONE"
-                    color = "#8BC34A" # Light green
-                    bg = "rgba(139, 195, 74, 0.15)"
+                    accent = "#66BB6A"
+                    bg = "rgba(76, 175, 80, 0.28)"
+                    text_color = "#EAF9EC"
+                else:
+                    tier = "MILD DISCOUNT"
+                    accent = "#FFCA28"
+                    bg = "rgba(255, 193, 7, 0.28)"
+                    text_color = "#FFF8E1"
 
                 bargains.append({
                     "Symbol": sym,
-                    "Name": str(r.get("Description", ""))[:25],
+                    "Name": str(r.get("Description", "") or "")[:24],
                     "Price": price,
-                    "Intrinsic": intrinsic,
+                    "Intrinsic": float(intrinsic),
                     "Discount": discount,
                     "Tier": tier,
-                    "Color": color,
+                    "Accent": accent,
                     "Bg": bg,
+                    "Text": text_color,
                 })
-                
+
     if not bargains:
         return
 
-    # Sort by the biggest discount first
     bargains.sort(key=lambda x: x["Discount"], reverse=True)
 
-    st.markdown("#### 🟢 Buying Opportunities (Trading >15% below Intrinsic Value)")
-    st.caption("These holdings are trading at a significant discount. **BARGAIN BUY** means it has hit the 50% Margin of Safety threshold.")
-    
-    # Display in columns (up to 4 per row)
-    cols = st.columns(4)
+    st.markdown("#### 🟢 Buying Opportunities (Trading ≥10% below Intrinsic Value)")
+    st.markdown(
+    """
+    <div style="font-size: 0.98rem; line-height: 1.45; color: rgba(250, 250, 250, 0.78); margin-bottom: 0.75rem;">
+        Holdings trading ≥10% below model intrinsic value. Tiers by discount below intrinsic:
+        <strong>MODERATE BUY</strong> = 10%–14% below · <strong>BUY ZONE</strong> = 15%–29% below ·
+        <strong>DEEP DISCOUNT</strong> = 30%–49% below · <strong>BARGAIN BUY</strong> = ≥50% below (50% Margin of Safety).
+        <strong>Price</strong> = current share price · <strong>Intrinsic</strong> = estimated fair value per share.
+    </div>
+    """,
+    unsafe_allow_html=True,
+    )
+
+    cols = st.columns(5)
     for i, b in enumerate(bargains):
-        with cols[i % 4]:
-            # Draw a card with dynamic colors based on the discount tier
+        with cols[i % 5]:
             st.markdown(
                 f"""
-                <div style="background-color: {b['Bg']}; border: 1px solid {b['Color']}; 
-                            border-radius: 8px; padding: 1rem; margin-bottom: 1rem;">
+                <div style="background-color: {b['Bg']}; border: 1.5px solid {b['Accent']};
+                            border-radius: 7px; padding: 0.6rem 0.7rem; margin-bottom: 0.65rem;">
                     <div style="display: flex; justify-content: space-between; align-items: baseline;">
-                        <div style="font-size: 1.2rem; font-weight: 700; color: #e8eaed;">{b['Symbol']}</div>
-                        <div style="font-size: 1rem; font-weight: 600; color: {b['Color']};">-{b['Discount']*100:.0f}%</div>
+                        <span style="font-size: 1rem; font-weight: 700; color: {b['Text']};">{b['Symbol']}</span>
+                        <span style="font-size: 0.9rem; font-weight: 700; color: {b['Accent']};">-{b['Discount']}%</span>
                     </div>
-                    <div style="font-size: 0.75rem; color: {b['Color']}; font-weight: 600; text-transform: uppercase; margin-bottom: 0.2rem;">
+                    <div style="font-size: 0.68rem; font-weight: 700; letter-spacing: 0.04em;
+                                color: {b['Accent']}; text-transform: uppercase; margin-top: 0.1rem;">
                         {b['Tier']}
                     </div>
-                    <div style="font-size: 0.75rem; color: #9aa0a6; margin-bottom: 0.5rem;">
+                    <div style="font-size: 0.7rem; color: rgba(255,255,255,0.72); white-space: nowrap;
+                                overflow: hidden; text-overflow: ellipsis; margin: 0.2rem 0 0.35rem 0;">
                         {b['Name']}
                     </div>
-                    <div style="display: flex; justify-content: space-between; font-size: 0.85rem;">
-                        <div style="color: #9aa0a6;">Price: <strong>${b['Price']:.2f}</strong></div>
-                        <div style="color: #9aa0a6;">Value: <strong>${b['Intrinsic']:.2f}</strong></div>
+                    <div style="display: flex; justify-content: space-between; font-size: 0.76rem; color: {b['Text']};">
+                        <span>Price: <strong>${b['Price']:.2f}</strong></span>
+                        <span>Intrinsic: <strong>${b['Intrinsic']:.2f}</strong></span>
                     </div>
                 </div>
                 """,
-                unsafe_allow_html=True
+                unsafe_allow_html=True,
             )
     st.divider()
 
@@ -729,12 +757,12 @@ def _build_signals(df: pd.DataFrame) -> dict:
 
         try:
             fin = fetch(sym)
-        except FetchError as e:
-            print(f"[signals] {sym} FetchError: {e}")
+        except FetchError as e:            
+            print(f"[signals] {sym} FetchError: {e}", file=sys.stdout, flush=True)
+            traceback.print_exc(file=sys.stdout)
             out[sym] = {}
             continue
         except Exception as e:
-            import traceback
             print(f"[signals] {sym} EXCEPTION: {type(e).__name__}: {e}")
             traceback.print_exc()
             out[sym] = {}
@@ -746,7 +774,7 @@ def _build_signals(df: pd.DataFrame) -> dict:
             rev_w = big5.sales.values
 
             eps_ttm = float(fin.eps.iloc[-1]) if not fin.eps.empty else None
-            current_eps = eps_ttm if (eps_ttm and eps_ttm > 0) else None
+            current_eps = eps_ttm
             fcf_ttm = (
                 float(fin.free_cash_flow.iloc[-1])
                 if not fin.free_cash_flow.empty else None
@@ -754,10 +782,36 @@ def _build_signals(df: pd.DataFrame) -> dict:
 
             # --- Use the shared model growth logic from valuation.py ---
             # This ensures My Investments perfectly matches the Stock Analyzer.
-            # 1. Get growth (centralized)
-            growth = get_model_growth(fin, eps_w)
+            
+            # Prepare the big5_values dictionary for the centralized valuation logic. Old code was using series directly.
+            big5_values = {
+                "eps": eps_w,
+                "sales": rev_w,
+                "fcf": getattr(big5, "fcf", None).values if getattr(big5, "fcf", None) is not None else {},
+                "bvps": getattr(big5, "bvps", None).values if getattr(big5, "bvps", None) is not None else {},
+                "roic": getattr(big5, "roic", None).values if getattr(big5, "roic", None) is not None else {},
+            }
 
-            # 2. Call the centralized valuation logic (used by both this page and Stock Analyzer)
+            # 1. Get growth (centralized)
+            raw_growth = get_model_growth(fin, big5_values)            
+            growth = raw_growth[0] if isinstance(raw_growth, tuple) else raw_growth
+            if isinstance(growth, tuple):
+                growth = growth[0] if growth else None
+
+            # Fallback to best positive Big 5 EPS or Revenue growth if model growth is None/non-positive
+            if growth is None or growth <= 0:
+                for w in (5, 3, 10, 1):
+                    v = eps_w.get(w)
+                    if v is not None and v > 0:
+                        growth = min(v, 0.40)
+                        break
+            if growth is None or growth <= 0:
+                for w in (5, 3, 10, 1):
+                    v = rev_w.get(w)
+                    if v is not None and v > 0:
+                        growth = min(v, 0.40)
+                        break
+
             val_res = calculate_intrinsic_value(
                 current_eps=current_eps,
                 fcf_ttm=fcf_ttm,
@@ -767,11 +821,43 @@ def _build_signals(df: pd.DataFrame) -> dict:
                 current_price=fin.current_price,
                 growth_rate=growth,
                 historical_pe=fin.pe_ratio_ttm,
-                valuation_method="median"
+                valuation_method="model",
+                big5_values=big5_values,
             )
+
+            intrinsic = val_res.get("intrinsic_value") if isinstance(val_res, dict) else None
+            method = val_res.get("method") if isinstance(val_res, dict) else None
+
+            # If no model applied (e.g., negative EPS routed to median with growth=None),
+            # retry median valuation with a conservative baseline growth rate if we have EPS or FCF.
+            if intrinsic is None and method == "No models applicable":
+                fallback_g = growth if (growth is not None and growth > 0) else 0.05
+                if current_eps or (fcf_ttm and fcf_ttm > 0 and fin.shares_outstanding):
+                    val_res = calculate_intrinsic_value(
+                        current_eps=current_eps,
+                        fcf_ttm=fcf_ttm,
+                        shares_outstanding=fin.shares_outstanding,
+                        book_value_per_share=fin.book_value_per_share,
+                        dividend_yield=fin.dividend_yield,
+                        current_price=fin.current_price,
+                        growth_rate=fallback_g,
+                        historical_pe=fin.pe_ratio_ttm,
+                        valuation_method="median",
+                        big5_values=big5_values,
+                    )
+                    if isinstance(val_res, dict):
+                        intrinsic = val_res.get("intrinsic_value")
+                        method = val_res.get("method")
+
+            if intrinsic is None:
+                print(
+                    f"[no-model] {sym}: eps={current_eps}, growth={growth}, fcf={fcf_ttm}, "
+                    f"bvps={fin.book_value_per_share}, pe={fin.pe_ratio_ttm}, val_res={val_res}",
+                    file=sys.stdout,
+                    flush=True,
+                )
             
-            intrinsic = val_res["intrinsic_value"]
-            method = val_res["method"]
+
 
             out[sym] = {
                 "rev_10y": rev_w.get(10),
@@ -787,9 +873,8 @@ def _build_signals(df: pd.DataFrame) -> dict:
                 "intrinsic_method": method,
             }
         except Exception as e:
-            import traceback
             print(f"[signals] {sym} inner EXCEPTION: {type(e).__name__}: {e}")
-            traceback.print_exc()
+            print(traceback.format_exc(), file=sys.stdout, flush=True)
             out[sym] = {}
 
     progress.empty()
@@ -1401,7 +1486,7 @@ def _positions_table(df: pd.DataFrame, signals: dict) -> None:
         f"Showing {len(out)} rows. "
         "Growth columns are CAGRs over each window. "
         "Wonder is the 0–10 quality score. "
-        "Intrinsic is the median of valuation methods that succeeded — see Method. "
+        "Intrinsic is the model valuation method that succeeded — see Method. "
         "vs Intrinsic: green = trading below fair value, red = above."
     )
 
@@ -1478,8 +1563,6 @@ def render_my_investments() -> None:
     if raw.empty:
         st.warning("CSV parsed to zero rows.")
         return
-
-    csv_df = _derive(raw)                      # as exported (kept for the comparison line)
     try:
         raw_live, live_info = apply_live_prices(raw)
     except Exception as e:                    # never let a price problem blank the page

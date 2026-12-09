@@ -26,6 +26,9 @@ import io
 import os
 import re
 import sys
+import traceback
+
+seen_tracebacks: set[tuple[str, int]] = set()
 
 # Force UTF-8 encoding for Windows services so emojis don't crash the cycle
 # line_buffering/write_through: under NSSM stdout is a file, and a block-buffered wrapper

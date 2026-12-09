@@ -343,7 +343,7 @@ def render_analyzer() -> None:
     if val is None:
         # Determine if this is a custom input
         _is_custom = (selected_growth_mode == "Custom")
-        st.write({"Selected mode": selected_growth_mode,"Actual growth passed to valuation": calc_growth,"Actual growth percentage": f"{calc_growth * 100:.6f}%" if calc_growth is not None else None,"Big5 EPS growth": big5_eps_g,"Model growth": _model_growth(),})
+        #st.write({"Selected mode": selected_growth_mode,"Actual growth passed to valuation": calc_growth,"Actual growth percentage": f"{calc_growth * 100:.6f}%" if calc_growth is not None else None,"Big5 EPS growth": big5_eps_g,"Model growth": _model_growth(),})
         print("\n" + "-" * 60)
         print(f"[DEBUG analyzer.py] Ticker: {fin.ticker} | Data Source: {fin.data_source}")
         print(f"  fin.eps series      :\n{fin.eps.tail(5)}")
