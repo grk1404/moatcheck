@@ -3,22 +3,35 @@ from __future__ import annotations
 
 from pathlib import Path
 
-
+import sys
+import traceback
 import pandas as pd
 import streamlit as st
 from datetime import datetime
 import json
 import statistics
 from pathlib import Path
+
 from moatcheck.valuation import get_model_growth, calculate_intrinsic_value
-import sys
-import traceback
+from golden_cross import CrossSignal, scan_crosses
 
 DATA_DIR = Path("data")
 # Look for any of these in priority order; first one that exists wins.
 CSV_CANDIDATES = [
     DATA_DIR / "fidelity_positions.csv",
 ]
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _cached_scan_crosses(
+    symbols: tuple[str, ...],
+    lookback_days: int = 10,
+    history_period: str = "2y",
+) -> dict[str, dict[str, CrossSignal]]:
+    return scan_crosses(
+        symbols=symbols,
+        lookback_days=lookback_days,
+        history_period=history_period,
+    )
 
 def _scan_52w_highs(df: pd.DataFrame) -> list[dict]:
     """Scan equity positions for those trading near their 52-week high.
@@ -1585,6 +1598,8 @@ def render_my_investments() -> None:
     _hero_strip(df)                 # Hero Strip
     _render_52w_alert(df)           # 52-week high stock alerts    
     _render_top_movers(df)          # Top Movers
+    if "Symbol" in df.columns:      # Golden Cross & Death Cross alerts
+        _render_sma_cross_alerts(df["Symbol"].tolist(), lookback_days=10)
     
     # Fetch cached signals early so we can use them for the Bargain Buys list
     with st.spinner("Loading valuations..."):
@@ -1614,3 +1629,53 @@ def render_my_investments() -> None:
         "Read-only snapshot. Not investment advice. "
         "Intrinsic values are model estimates, not predictions."
     )
+
+def _render_sma_cross_alerts(symbols: list[str], lookback_days: int = 10) -> None:
+    clean_syms = tuple(
+        sorted({str(s).strip().upper() for s in symbols if s and str(s).strip()})
+    )
+    if not clean_syms:
+        return
+
+    with st.spinner("Checking 50/200-day Golden & Death Crosses..."):
+        scan = _cached_scan_crosses(clean_syms, lookback_days=lookback_days, history_period="2y")
+
+    fresh_golden = [
+        sig for sig in scan["golden"].values() if sig.is_fresh and sig.cross_type == "golden_cross"
+    ]
+    fresh_death = [
+        sig for sig in scan["death"].values() if sig.is_fresh and sig.cross_type == "death_cross"
+    ]
+
+    st.subheader(f"Golden Cross Alert and Death Cross Alerts (Last {lookback_days} Sessions)")
+
+    if not fresh_golden and not fresh_death:
+        st.caption("No fresh Golden Cross or Death Cross signals detected across current holdings.")
+        return
+
+    cols = st.columns(2)
+
+    with cols[0]:
+        st.markdown("**Golden Crosses (50-SMA > 200-SMA)**")
+        if not fresh_golden:
+            st.caption("None in window.")
+        for sig in sorted(fresh_golden,
+                        key=lambda x: (x.days_since_cross if x.days_since_cross is not None else 999, x.symbol),):
+            spread = f"{sig.spread_pct:+.1f}%" if sig.spread_pct is not None else "n/a"
+            price = f"${sig.last_price:,.2f}" if sig.last_price is not None else "n/a"
+            st.success(
+                f"**{sig.symbol}** — {price} · Crossed {sig.days_since_cross}d ago "
+                f"({sig.crossed_on}) · Spread: {spread}"
+            )
+
+    with cols[1]:
+        st.markdown("**Death Crosses (50-SMA < 200-SMA)**")
+        if not fresh_death:
+            st.caption("None in window.")
+        for sig in sorted(fresh_death, key=lambda x: (x.days_since_cross if x.days_since_cross is not None else 999, x.symbol),):
+            spread = f"{sig.spread_pct:+.1f}%" if sig.spread_pct is not None else "n/a"
+            price = f"${sig.last_price:,.2f}" if sig.last_price is not None else "n/a"
+            st.warning(
+                f"**{sig.symbol}** — {price} · Crossed {sig.days_since_cross}d ago "
+                f"({sig.crossed_on}) · Spread: {spread}"
+            )

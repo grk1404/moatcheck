@@ -462,13 +462,18 @@ def render_analyzer() -> None:
 
     _intrinsic_sub = ""
     _intrinsic_color = "#9aa0a6"
-    if val and fin.current_price and val.value_price:
-        _upside = (val.value_price - fin.current_price) / fin.current_price
-        if _upside < 0:
-            _intrinsic_sub = f"{abs(_upside)*100:.1f}% above Value Price"
+    if val and fin.current_price and val.value_price and val.value_price > 0:
+        if fin.current_price >= val.value_price:
+            _pct_above = ((fin.current_price - val.value_price) / val.value_price) * 100.0
+            _multiple = fin.current_price / val.value_price
+            if _pct_above >= 200.0:
+                _intrinsic_sub = f"{_multiple:.1f}x Value Price ({_pct_above:,.0f}% above)"
+            else:
+                _intrinsic_sub = f"{_pct_above:.1f}% above Value Price"
             _intrinsic_color = "#FFA726"
         else:
-            _intrinsic_sub = f"{_upside*100:.1f}% below Value Price"
+            _pct_below = ((val.value_price - fin.current_price) / val.value_price) * 100.0
+            _intrinsic_sub = f"{_pct_below:.1f}% below Value Price"
             _intrinsic_color = "#00E676"
 
     top1, top2, top3, top4, top5, top6, top7, top8 = st.columns([1, 1.4, 1, 1, 1, 1, 1, 1.2])
