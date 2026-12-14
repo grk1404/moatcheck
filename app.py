@@ -11,6 +11,7 @@ from investments import render_my_investments
 from technical_indicators import TechnicalIndicatorAnalyzer
 from tqqq import render_tqqq_sqqq_signals
 from institutions  import render_institutional_activity
+from backtest_page import render_backtest, page_backtest
 
 warnings.filterwarnings('ignore')
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
@@ -1015,6 +1016,7 @@ def page_technical(): render_technical_analysis()
 def page_tqqq(): render_tqqq_sqqq_signals()
 def page_institutions(): render_institutional_activity()
 def page_investments(): render_my_investments()
+def page_backtest(): render_backtest() 
 
 
 # --- Navigation ---
@@ -1026,6 +1028,7 @@ pg = st.navigation([
     st.Page(page_tqqq, title="TQQQ / SQQQ", icon="🚀"),
     st.Page(page_institutions, title="Institutional Activity", icon="🏛️"),
     st.Page(page_investments, title="My Investments", icon="💰"),
+    st.Page(page_backtest, title="Back Test", icon="🧪"),
 ])
 
 pg.run()

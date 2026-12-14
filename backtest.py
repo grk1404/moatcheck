@@ -16,6 +16,7 @@ Price frame columns (see load_backtest_data):
 """
 from __future__ import annotations
 
+import yfinance as yf
 from dataclasses import dataclass, field
 from datetime import timedelta
 
@@ -27,6 +28,21 @@ BENCH_SYMBOL = "QQQ"
 # days before the window; 450 leaves margin for holidays and data gaps.
 WARMUP_CALENDAR_DAYS = 450
 
+
+def _fetch_history(symbol: str, start: str, end: str) -> pd.DataFrame:
+    """Fetch daily OHLC via plain yfinance, using the app's shared session.
+
+    yfinance_cache's Ticker.__init__ fails on pandas 3.x
+    (yfc_ticker.py:420 tz_localize bug). We bypass the cache here for
+    the backtest. If yfinance_cache is fixed later, this can revert to
+    data_provider.get_ticker(symbol).history(...).
+    """
+    try:
+        from data_provider import _shared_session
+        session = _shared_session
+    except Exception:
+        session = None  # fall back to yfinance's default session
+    return yf.Ticker(symbol, session=session).history(start=start, end=end)
 
 @dataclass
 class BacktestResult:
@@ -71,8 +87,7 @@ def load_backtest_data(ticker: str, start: str, end: str, signal_symbol: str | N
     defined on the first day of the window. Rows are inner-joined across
     symbols; df.attrs["dropped_ticker_bars"] counts ticker bars lost to the
     join so the UI can warn when another symbol's calendar clipped the data.
-    """
-    from data_provider import get_ticker
+    """   
 
     start_dt = pd.to_datetime(start)
     extended_start = (start_dt - timedelta(days=WARMUP_CALENDAR_DAYS)).strftime("%Y-%m-%d")
@@ -81,13 +96,15 @@ def load_backtest_data(ticker: str, start: str, end: str, signal_symbol: str | N
     hist_by_sym: dict[str, pd.DataFrame] = {}
     for sym in dict.fromkeys([ticker, BENCH_SYMBOL, signal_symbol]):
         try:
-            hist = get_ticker(sym).history(start=extended_start, end=end)
+            hist = _fetch_history(sym, extended_start, end)
         except Exception as e:
             raise RuntimeError(f"Could not fetch {sym}: {e}") from e
         if hist is None or hist.empty:
             raise RuntimeError(f"No data returned for {sym} in {extended_start}..{end}")
         hist = hist.copy()
-        hist.index = pd.to_datetime(hist.index).tz_localize(None)
+        hist.index = pd.to_datetime(hist.index)
+        if hist.index.tz is not None:
+            hist.index = hist.index.tz_convert(None)
         hist_by_sym[sym] = hist
 
     tk, qq, sg = hist_by_sym[ticker], hist_by_sym[BENCH_SYMBOL], hist_by_sym[signal_symbol]

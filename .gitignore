@@ -41,3 +41,28 @@ Thumbs.db
 # Project Data (CSVs, JSON state, trade logs)
 data/
 data/alert_secrets.json
+agents/
+        .claude/
+        2026-11-25T21-17_export.csv
+        analyzer - Copy.py
+        app.py.BAK
+        backtest_knn.py
+        backtest_ml.py
+        backtest_page.py
+        build_training_dataset.py
+        cache_utils.py
+        debug_ml.py
+        errors_20261125_1535.csv
+        filtered_out.csv
+        filtered_out_full.csv
+        historical_analysis.py
+        moatcheck/edgar_55_diagnostics.csv
+        moatcheck/failed_55_tickers.csv
+        moatcheck/inspect_ipo_tables.py
+        moatcheck/test_ant_ipo.py
+        moatcheck/test_edgar_55.py
+        moatcheck/valuation - Copy.py
+        query_stock.py
+        remaining_errors.csv
+        remaining_errors_full.csv
+        train_ml.py

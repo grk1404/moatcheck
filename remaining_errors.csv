@@ -1,0 +1,288 @@
+ticker,company,quote_type
+ADRX,"ADARx Pharmaceuticals, Inc.",EQUITY
+ABLV,Able View Global Inc.,EQUITY
+ADUR,Aduro Clean Technologies Inc.,EQUITY
+ACB,Aurora Cannabis Inc.,EQUITY
+AEC,Anfield Energy Inc.,EQUITY
+ADAG,Adagene Inc.,EQUITY
+ACCL,Acco Group Holdings Limited,EQUITY
+ADBT,"Advasa Holdings, Inc.",EQUITY
+AETR,Aetherion Technologies Inc.,EQUITY
+AFRI,Forafric Global PLC,EQUITY
+AGMH,AGM Group Holdings Inc.,EQUITY
+AHMA,Ambitions Enterprise Management Co. L.L.C,EQUITY
+AGCC,Agencia Comercial Spirits Ltd,EQUITY
+AHG,Akso Health Group,EQUITY
+AGMB,AgomAb Therapeutics NV,EQUITY
+AIFU,AIFU Inc.,EQUITY
+AIBZ,Bitzero Holdings Inc.,EQUITY
+AIIR,AIR Global PLC,EQUITY
+AIOS,AIOS Tech Inc.,EQUITY
+AIIO,Robo.ai Inc.,EQUITY
+AIOK,AI OKTO CORP.,EQUITY
+AKTS,"Aktis Oncology, Inc.",EQUITY
+ALPS,Alps Group Inc,EQUITY
+AIXI,Xiao-I Corporation,EQUITY
+ALM,Almonty Industries Inc.,EQUITY
+AMRO,Amaero Inc.,EQUITY
+AMBR,Amber International Holding Limited,EQUITY
+ALLT,Allot Ltd.,EQUITY
+ANPA,Rich Sparkle Holdings Limited,EQUITY
+ALMR,"Alamar Biosciences, Inc.",EQUITY
+AMSS,"AMASS Brands, Inc.",EQUITY
+ANT,"Anthropic, PBC",EQUITY
+ANTA,Antalpha Platform Holding Compa,EQUITY
+APC,ARKO Petroleum Corp.,EQUITY
+API,"Agora, Inc.",EQUITY
+APMD,"Apnimed, Inc.",EQUITY
+APUR,Aperture AC,EQUITY
+APWC,Asia Pacific Wire & Cable Corporation Limited,EQUITY
+APXC,Apex Critical Metals Corp.,EQUITY
+ARM,Arm Holdings plc,EQUITY
+ARBE,Arbe Robotics Ltd.,EQUITY
+ARCL,ARC Group Acquisition I Corp,EQUITY
+ASPE,"Aspen Neuroscience, Inc.",EQUITY
+ARXS,"Arxis, Inc.",EQUITY
+AAUC,Allied Gold Corporation,EQUITY
+AERO,"Grupo Aeromexico, S.A.B. de C.V",EQUITY
+ADIG,ADI Global Distribution Inc,EQUITY
+ASML,ASML Holding N.V.,EQUITY
+ATGL,Alpha Technology Group Limited,EQUITY
+AEM,Agnico Eagle Mines Limited,EQUITY
+ATAT,Atour Lifestyle Holdings Limited,EQUITY
+ATCX,Atlas Critical Minerals Corporation,EQUITY
+AURE,Aurelion Inc.,EQUITY
+AVAT,Avalanche Treasury Corporation,EQUITY
+AVLN,Avalyn Pharma Inc.,EQUITY
+AER,AerCap Holdings N.V.,EQUITY
+ATTO,"Attovia Therapeutics, Inc.",EQUITY
+ATTT,Atlas Trinity Tech Limited,EQUITY
+AGBK,Agi Inc.,EQUITY
+AUGO,Aura Minerals Inc.,EQUITY
+AUDC,AudioCodes Ltd.,EQUITY
+AMTD,AMTD IDEA Group,EQUITY
+AXG,Solowin Holdings,EQUITY
+AXNX,Axonex AI Group Limited,EQUITY
+AYA,Aya Gold & Silver Inc.,EQUITY
+AIB,AIB Data Centers Inc.,EQUITY
+AG,First Majestic Silver Corp.,EQUITY
+BBCI,Bradbury Capital Inc.,EQUITY
+AZI,Autozi Internet Technology (Global) Ltd.,EQUITY
+AGI,Alamos Gold Inc.,EQUITY
+ARCO,Arcos Dorados Holdings Inc.,EQUITY
+BANL,CBL International Limited,EQUITY
+AQN,Algonquin Power & Utilities Corp.,EQUITY
+ARIS,Aris Mining Corporation,EQUITY
+ASA,ASA Gold and Precious Metals Limited,EQUITY
+BBTX,"Bambusa Therapeutics, Inc.",EQUITY
+BAOS,Baosheng Media Group Holdings Limited,EQUITY
+BANX,ArrowMark Financial Corp.,EQUITY
+ASC,Ardmore Shipping Corporation,EQUITY
+ALC,Alcon Inc.,EQUITY
+BDAI,"Biddance AI Systems, Inc.",EQUITY
+BDMD,Baird Medical Investment Holdings Limited,EQUITY
+BDRX,Biodexa Pharmaceuticals Plc,EQUITY
+BHST,BioHarvest Sciences Inc. Common Stock,EQUITY
+BGIN,Bgin Blockchain Limited,EQUITY
+BGL,Blue Gold Limited,EQUITY
+BGM,BGM Group Ltd.,EQUITY
+BILI,Bilibili Inc.,EQUITY
+BIDU,"Baidu, Inc.",EQUITY
+BIOT,Instinct Bio Technical Company Holdings Inc.,EQUITY
+BIYA,Baiya International Group Inc.,EQUITY
+BLSM,"BlossomHill Therapeutics, Inc.",EQUITY
+BLDP,Ballard Power Systems Inc.,EQUITY
+BLTE,"Belite Bio, Inc",EQUITY
+BMM,Blue Moon Metals Inc.,EQUITY
+BMMX,Black Mammoth Metals Corporation,EQUITY
+BMR,Beamr Imaging Ltd.,EQUITY
+ATHM,Autohome Inc.,EQUITY
+B,Barrick Mining Corporation,EQUITY
+BABA,Alibaba Group Holding Limited,EQUITY
+ATS,ATS Corporation,EQUITY
+BNR,Burning Rock Biotech Limited,EQUITY
+AUXX,Gold X2 Mining Inc.,EQUITY
+AVEX,AEVEX Corp.,EQUITY
+BON,Bon Natural Life Limited,EQUITY
+BOSC,B.O.S. Better Online Solutions Ltd.,EQUITY
+BBDO,Banco Bradesco S.A.,EQUITY
+BOT,"Robostrategy, Inc.",EQUITY
+BRAG,Bragg Gaming Group Inc.,EQUITY
+BBD,Banco Bradesco S.A.,EQUITY
+BEBE,TGE Value Creative Solutions Corp,EQUITY
+BRAI,Braiin Limited,EQUITY
+BRNX,BrenX Ltd.,EQUITY
+BRBI,BRBI BR Partners S.A.,EQUITY
+BRTM,B&R Technology Merger Corp.,EQUITY
+BCE,BCE Inc.,EQUITY
+BGSI,Boyd Group Services Inc.,EQUITY
+BRUN,"Boost Run, Inc.",EQUITY
+BEKE,KE Holdings Inc.,EQUITY
+BRVE,"Braveheart Bio, Inc.",EQUITY
+BSEM,"BioStem Technologies, Inc.",EQUITY
+BSP,Bending Spoons S.p.A.,EQUITY
+BULL,Webull Corporation,EQUITY
+BTQ,BTQ Technologies Corp.,EQUITY
+BTTC,Black Titan Corporation,EQUITY
+BMO,Bank of Montreal,EQUITY
+BVC,BitVentures Limited,EQUITY
+BZ,Kanzhun Limited,EQUITY
+BUUU,BUUU Group Limited,EQUITY
+BZUN,Baozun Inc.,EQUITY
+BYAH,"Park Ha Biological Technology Co., Ltd.",EQUITY
+BOBS,"Bob's Discount Furniture, Inc.",EQUITY
+CAAS,"China Automotive Systems, Inc.",EQUITY
+CAES,"Cantor Equity Partners VII, Inc.",EQUITY
+CAE,CAE Inc.,EQUITY
+BN,Brookfield Corporation,EQUITY
+CAMT,Camtek Ltd.,EQUITY
+CAN,Canaan Inc.,EQUITY
+CBRS,Cerebras Systems Inc.,EQUITY
+CCCT,Columbus Circle Capital Corp III,EQUITY
+CBAT,CBAK Energy Technology Limited,EQUITY
+CCG,Cheche Group Inc.,EQUITY
+CCEC,Capital Clean Energy Carriers Corp.,EQUITY
+BLX,Bladex Inc.,EQUITY
+CCHH,CCH Holdings Ltd,EQUITY
+CDTG,CDT Environmental Technology Investment Holdings Limited,EQUITY
+CCTG,CCSC Technology International Holdings Limited,EQUITY
+BIP, Brookfield Infrastructure Partners Inc.,EQUITY
+CGCF,Cartesian Growth Corporation IV,EQUITY
+CGEN,Compugen Ltd.,EQUITY
+CGNT,Cognyte Software Ltd.,EQUITY
+CGTL,Creative Global Technology Holdings Limited,EQUITY
+CHKP,Check Point Software Technologies Ltd.,EQUITY
+BNJ,Brookfield Finance Inc. 4.50% P,EQUITY
+CHA,Chagee Holdings Limited,EQUITY
+CHAI,Core AI Holdings,EQUITY
+BNS,The Bank of Nova Scotia,EQUITY
+CISS,C3is Inc.,EQUITY
+CHSN,Chanson International Holding,EQUITY
+CHWM,Chilwa Minerals Limited,EQUITY
+BQ,Boqii Holding Limited,EQUITY
+BTG,B2Gold Corp.,EQUITY
+BTE,Baytex Energy Corp.,EQUITY
+CLWT,Euro Tech Holdings Company Limited,EQUITY
+BORR,Borr Drilling Limited,EQUITY
+BTGO,"BitGo Holdings, Inc.",EQUITY
+CLYD,"Clywedog Therapeutics, Inc.",EQUITY
+CLGN,CollPlant Biotechnologies Ltd,EQUITY
+CLIK,Click Holdings Limited,EQUITY
+CLPS,CLPS Incorporation,EQUITY
+CANF,Can-Fite BioPharma Ltd.,EQUITY
+CNEY,CN Energy Group. Inc.,EQUITY
+CGAU,Centerra Gold Inc.,EQUITY
+CANG,Cango Inc.,EQUITY
+CCM,Concord Medical Services Holdings Limited,EQUITY
+BNT,Brookfield Wealth Solutions Ltd.,EQUITY
+CNL,Collective Mining Ltd.,EQUITY
+COAG,"Hemab Therapeutics Holdings, Inc.",EQUITY
+CNXU,Conexeu Sciences Inc.,EQUITY
+CPOP,"Pop Culture Group Co., Ltd",EQUITY
+CRE,Cre8 Enterprise Limited,EQUITY
+CRMN,Skyline Builders Group Holding Limited,EQUITY
+CRNT,Ceragon Networks Ltd.,EQUITY
+CCJ,Cameco Corporation,EQUITY
+CSTE,Caesarstone Ltd.,EQUITY
+CSHR,CoinShares PLC,EQUITY
+CSIQ,Canadian Solar Inc.,EQUITY
+CTRM,Castor Maritime Inc.,EQUITY
+CTW,CTW,EQUITY
+CTY,"City Therapeutics, Inc.",EQUITY
+CET,Central Securities Corporation,EQUITY
+CUPR,Cuprina Holdings (Cayman) Limited,EQUITY
+CUVL,Clinuvel Pharmaceuticals Limited,EQUITY
+CXII,Churchill Capital Corp XII,EQUITY
+CZZL,Cizzle Brands Corporation,EQUITY
+DAVI,Davion Healthcare Plc,EQUITY
+DCBO,Docebo Inc.,EQUITY
+DCX,Digital Currency X Technology Inc.,EQUITY
+DDI,"DoubleDown Interactive Co., Ltd.",EQUITY
+CHOW,ChowChow Cloud International Holdings Limited,EQUITY
+CDLR,Cadeler plc,EQUITY
+DEFT,DeFi Technologies Inc.,EQUITY
+DETX,"Liberty Defense Holdings, Ltd.",EQUITY
+DLXY,Delixy Holdings Limited,EQUITY
+DKI,Darkiris Inc.,EQUITY
+CIB,Grupo Cibest S.A.,EQUITY
+CM,Canadian Imperial Bank of Commerce,EQUITY
+CMCM,Cheetah Mobile Inc.,EQUITY
+CMDB,Costamare Bulkers Holdings Limited,EQUITY
+CMRE,Costamare Inc.,EQUITY
+COE,51Talk Online Education Group,EQUITY
+CVE,Cenovus Energy Inc.,EQUITY
+CNF,CNFinance Holdings Limited,EQUITY
+CSQR,"Csquare, Inc.",EQUITY
+CNQ,Canadian Natural Resources Limited,EQUITY
+CNI,Canadian National Railway Company,EQUITY
+DMRC,Digimarc Corporation,EQUITY
+DDL,Dingdong (Cayman) Limited,EQUITY
+DAO,"Youdao, Inc.",EQUITY
+DAC,Danaos Corporation,EQUITY
+DNN,Denison Mines Corp.,EQUITY
+DOO,BRP Inc.,EQUITY
+DOYU,DouYu International Holdings Limited,EQUITY
+DOGZ,Dogness (International) Corporation,EQUITY
+DOX,Amdocs Limited,EQUITY
+DQ,Daqo New Energy Corp.,EQUITY
+DPRO,Draganfly Inc.,EQUITY
+DRTS,Alpha Tau Medical Ltd.,EQUITY
+DSY,Big Tree Cloud Holdings Limited,EQUITY
+DSWL,"Deswell Industries, Inc.",EQUITY
+DSGX,The Descartes Systems Group Inc.,EQUITY
+DSC,DSC Holdings Ltd.,EQUITY
+ECX,ECARX Holdings Inc.,EQUITY
+DXST,Decent Holding Inc.,EQUITY
+EBON,Ebang International Holdings Inc.,EQUITY
+DTSS,Datasea Intelligent Technology Ltd.,EQUITY
+DUO,Fangdd Network Group Ltd.,EQUITY
+ELC,"Entergy Louisiana, LLC COLLATERAL TR MT",EQUITY
+EDTK,Skillful Craftsman Education Technology Limited,EQUITY
+ELMT,The Elmet Group Co.,EQUITY
+ELVA,Electrovaya Inc.,EQUITY
+EFTY,"Etoiles Capital Group Co., Ltd",EQUITY
+ENGS,Energys Group Limited,EQUITY
+EOCN,Eocene Ltd.,EQUITY
+ELPW,Elong Power Holding Limited,EQUITY
+ENLV,Enlivex Ltd.,EQUITY
+ELTK,Eltek Ltd.,EQUITY
+ENO,"Entergy Utility Group, Inc. 1ST MTG BD 66",EQUITY
+ESEA,Euroseas Ltd.,EQUITY
+ENRD,Einride AB (publ),EQUITY
+ESLT,Elbit Systems Ltd.,EQUITY
+EPOW,E-Power Inc.,EQUITY
+ETRA,"Electra Therapeutics, Inc.",EQUITY
+FAMI,"Farmmi, Inc.",EQUITY
+FEBO,Fenbo Holdings Limited,EQUITY
+FCDH,Forcendra Holding Limited,EQUITY
+EXYN,"Exyn Technologies, Inc.",EQUITY
+FBDT,"First Breach, Inc.",EQUITY
+EPRX,Eupraxia Pharmaceuticals Inc.,EQUITY
+EZGO,EZGO Technologies Ltd.,EQUITY
+FBGL,FBS Global Limited,EQUITY
+FCHL,Fitness Champs Holdings Limited,EQUITY
+FENG,Phoenix New Media Limited,EQUITY
+EPSM,Epsium Enterprise Limited,EQUITY
+FLNG,FLEX LNG Ltd.,EQUITY
+FRTT,Fort Technology Inc.,EQUITY
+FLX,BingEx Limited,EQUITY
+FOFO,"Hang Feng Technology Innovation Co., Ltd.",EQUITY
+FRSX,Foresight Autonomous Holdings Ltd.,EQUITY
+FFTT,Masonglory Limited,EQUITY
+FJDI,ARC Group Securities Acquisition I,EQUITY
+FUTU,Futu Holdings Limited,EQUITY
+FMS,Fresenius Medical Care AG,EQUITY
+FORTY,Formula Systems (1985) Ltd.,EQUITY
+FSV,FirstService Corporation,EQUITY
+FRVO,Fervo Energy Company,EQUITY
+FTS,Fortis Inc.,EQUITY
+GASS,StealthGas Inc.,EQUITY
+FUFU,BitFuFu Inc.,EQUITY
+FXHO,UTime Limited,EQUITY
+GCL,GCL Global Holdings Ltd,EQUITY
+GBC,"Georgia Banking Company, Inc.",EQUITY
+GDHG,Golden Heaven Group Holdings Ltd.,EQUITY
+GHG,GreenTree Hospitality Group Ltd.,EQUITY
+GDS,GDS Holdings Limited,EQUITY
+GAUZ,Gauzy Ltd.,EQUITY
+GENB,"Generate Biomedicines, Inc.",EQUITY

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import random
 import threading
 import time
@@ -9,7 +10,7 @@ from typing import Any, Callable, TypeVar
 import numpy as np
 import pandas as pd
 import requests
-import yfinance_cache as yf
+from data_provider import get_ticker
 
 T = TypeVar("T")
 
@@ -198,7 +199,16 @@ class Financials:
 
     def has_big5_history(self, min_years: int = 5) -> bool:
         """True if enough annual data exists to attempt a Big 5 calculation."""
-        return self.years_available >= min_years
+        return self.years_available >= min_years    
+
+    def slice_to_year(self, year: int):
+        """Returns a copy of the Financials object truncated to end at `year`."""
+        new_fin = copy.deepcopy(self)
+        for attr in ["eps", "revenue", "free_cash_flow", "equity", "net_income", "operating_cash_flow", "long_term_debt"]:
+            series = getattr(new_fin, attr, None)
+            if series is not None and not series.empty:
+                setattr(new_fin, attr, series[series.index <= year])
+        return new_fin
 
 
 # ---------------------------------------------------------------------------
@@ -396,7 +406,7 @@ def fetch(ticker: str) -> Financials:
 
     for cand_symbol, cand_exchange in candidates:
         try:
-            cand_yft = yf.Ticker(cand_symbol, session=_SESSION)
+            cand_yft = get_ticker(cand_symbol, session=_SESSION)
             cand_income = _fetch_stmt_with_empty_retry(lambda: cand_yft.income_stmt)
             cand_balance = _fetch_stmt_with_empty_retry(lambda: cand_yft.balance_sheet)
             cand_cash = _fetch_stmt_with_empty_retry(lambda: cand_yft.cashflow)
@@ -606,7 +616,7 @@ def fetch(ticker: str) -> Financials:
             if fin_ccy == "USD" or quote_ccy == "USD":
                 other = quote_ccy if fin_ccy == "USD" else fin_ccy
                 hist = _yf_call(
-                    lambda: yf.Ticker(f"{other}=X", session=_SESSION).history(period="5d")
+                    lambda: get_ticker(f"{other}=X", session=_SESSION).history(period="5d")
                 )
                 if hist is not None and not hist.empty:
                     rate_other_per_usd = float(hist["Close"].iloc[-1])
@@ -620,10 +630,10 @@ def fetch(ticker: str) -> Financials:
                     )
             else:
                 fx1 = _yf_call(
-                    lambda: yf.Ticker(f"{fin_ccy}=X", session=_SESSION).history(period="5d")
+                    lambda: get_ticker(f"{fin_ccy}=X", session=_SESSION).history(period="5d")
                 )
                 fx2 = _yf_call(
-                    lambda: yf.Ticker(f"{quote_ccy}=X", session=_SESSION).history(period="5d")
+                    lambda: get_ticker(f"{quote_ccy}=X", session=_SESSION).history(period="5d")
                 )
                 if fx1 is not None and not fx1.empty and fx2 is not None and not fx2.empty:
                     fin_per_usd = float(fx1["Close"].iloc[-1])

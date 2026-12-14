@@ -474,11 +474,7 @@ def calculate_intrinsic_value(
     else:
         raise ValueError(f"Unknown valuation_method: {valuation_method}.")
 
-    print(
-        f"[NOMODEL-ROUTE] method={valuation_method!r}, source={growth_source!r}, "
-        f"eps={current_eps!r}, growth={final_growth!r}, fcf={fcf_ttm!r}, bvps={book_value_per_share!r}",
-        file=sys.stdout,
-        flush=True,)
+    #print(f"[NOMODEL-ROUTE] method={valuation_method!r}, source={growth_source!r}, "  f"eps={current_eps!r}, growth={final_growth!r}, fcf={fcf_ttm!r}, bvps={book_value_per_share!r}", file=sys.stdout, flush=True,)
 
     res["growth_source"] = growth_source
     return res

@@ -27,6 +27,7 @@ from moatcheck.tickerlist import (
 )
 
 import json
+import joblib
 from pathlib import Path
 
 SCREENER_CACHE = Path("data/screener_results.json")
@@ -40,6 +41,15 @@ UNIVERSE_CACHE_TTL = timedelta(days=7)
 UNIVERSE_WORKERS = 4
 UNIVERSE_MAX_BLANK = 0.10                      # more than this share of empty rows = incomplete list
 UNIVERSE_RETRY_AFTER = timedelta(hours=1)      # how soon an incomplete list may be re-fetched
+
+# Load the ML model (if it exists)
+ML_MODEL_PATH = Path("data/moat_ml_model.pkl")
+ML_MODEL = None
+if ML_MODEL_PATH.exists():
+    try:
+        ML_MODEL = joblib.load(ML_MODEL_PATH)
+    except Exception as e:
+        print(f"⚠️ Could not load ML model: {e}")
 
 
 DROPPED_CACHE = Path("data/dropped_tickers.csv")
@@ -341,6 +351,7 @@ def _row_to_dict(r: ScreenerRow) -> dict:
         "market_cap": r.market_cap, "error": r.error,
         "big5_values": r.big5_values,
         "growth_info": r.growth_info,
+        "ml_score": r.ml_score,
     }
 
 
@@ -372,6 +383,7 @@ def _row_from_dict(d: dict) -> ScreenerRow:
         error=d.get("error"),
         big5_values=d.get("big5_values"),
         growth_info=d.get("growth_info"),
+        ml_score=d.get("ml_score"),
     )
 
 # ==================== CONFIGURATION ====================
@@ -429,6 +441,7 @@ class ScreenerRow:
     transient: bool = False    # SEC/Yahoo hiccup: retry, never cache
     big5_values: dict | None = None   # growth numbers per metric/window (independent of thresholds)
     growth_info: str | None = None
+    ml_score: float | None = None
 
 
 _VERDICT_COLORS = {
@@ -701,6 +714,23 @@ def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10
         else:
             exch = EXCHANGE_DISPLAY.get(str(exch).upper(), exch)
 
+         # --- ML PREDICTION ---
+        ml_prob = None
+        if ML_MODEL is not None:
+            try:
+                # Build the feature row (must match training data columns exactly)
+                _ml_features = pd.DataFrame([{
+                    "roic_5y": _all_big5["roic"].get(5) or 0,
+                    "eps_5y": _all_big5["eps"].get(5) or 0,
+                    "fcf_5y": _all_big5["fcf"].get(5) or 0,
+                    "sales_5y": _all_big5["sales"].get(5) or 0,
+                    "pe": historical_pe or 0
+                }])
+                # Predict probability of class 1 (beat market)
+                ml_prob = float(ML_MODEL.predict_proba(_ml_features)[0][1]) * 100
+            except Exception as e:
+                print(f"[ML] Failed for {ticker}: {e}")
+
         return ScreenerRow(
             company=fin.company_name or ticker,
             ticker=fin.ticker,
@@ -717,6 +747,7 @@ def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10
             error=final_error,
             big5_values=_big5_values(big5),
             growth_info=_g_txt,
+            ml_score=ml_prob, # ML prediction score (probability of beating the market)
         )
     except EdgarTransientError as e:
         return _error_row(ticker, e, transient=True)
@@ -1021,7 +1052,7 @@ _BIG5_ROWS = [
 ]
 
 _FRAME_COLS = ["ticker", "company", "verdict", "score", "stock_price", "value_price", "mos_price",
-               "pe_ratio", "market_cap", "sector", "industry", "exchange", "error", "growth_info"]
+               "pe_ratio", "market_cap", "sector", "industry", "exchange", "error", "growth_info", "ml_score"]
 
 _VERDICT_BADGE = {
     "BARGAIN BUY": "💎 BARGAIN BUY", "BUY": "🟢 BUY", "WATCH": "🟡 WATCH", "AVOID": "🔴 AVOID",
@@ -1042,6 +1073,7 @@ def rows_to_frame(rows: list[ScreenerRow]) -> pd.DataFrame:
         "sector": r.sector or "", "industry": r.industry or "", "exchange": r.exchange or "",
         "error": r.error or "",
         "growth_info": r.growth_info or "",
+        "ml_score": r.ml_score if r.ml_score is not None else None,
     } for r in rows]
     return pd.DataFrame(recs, columns=_FRAME_COLS)
 
@@ -1439,6 +1471,7 @@ def _view_table(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "Company": df["company"],
         "Verdict": df["verdict"].map(lambda v: _VERDICT_BADGE.get(v, v)),
         "Score": df["score"],
+        "ML Prob": df["ml_score"],
         "Price": df["stock_price"],
         "Value Price": df["value_price"],
         "MOS Price": df["mos_price"],
