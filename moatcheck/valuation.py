@@ -6,6 +6,7 @@ import statistics
 import math
 import sys
 from .intrinsic import dcf_two_stage, peter_lynch_fair, graham_formula, peg_fair_value, buffett_dcf
+from .big5 import compute_big5, big5_values_dict
 
 @dataclass
 class ValuationResult:
@@ -89,7 +90,7 @@ def get_model_growth(fin, big5_values: dict) -> tuple[float | None, str]:
         _bg = None
 
     # Model chooses the lower of positive Big 5 and Analyst
-    cands = [g for g in (_bg, _ag) if g is not None and g > 0]
+    cands = [g for g in (_bg, _ag) if g is not None]
     if cands:
         return min(cands), source
     return None, "None"
@@ -478,3 +479,250 @@ def calculate_intrinsic_value(
 
     res["growth_source"] = growth_source
     return res
+
+# ============================================================
+# SHARED ENTRY POINT — one behavior across Screener / Analyzer / tests
+# ============================================================
+from dataclasses import dataclass as _dc
+
+
+@_dc
+class AnalysisResult:
+    """Result of a full MoatCheck analysis of one ticker.
+
+    Never raises, never returns None. Errors become `error=...` and
+    `verdict="Error"` (or `"Retry"` for transient failures).
+    """
+    ticker: str
+    company: str = ""
+    score: float | None = None
+    stock_price: float | None = None
+    value_price: float | None = None
+    mos_price: float | None = None
+    verdict: str = "Unknown"
+    growth_rate: float | None = None
+    growth_source: str = ""
+    method: str = ""
+    error: str = ""
+    transient: bool = False
+    ml_score: float | None = None
+    big5_values: dict | None = None
+    data_source: str = ""
+    is_ifrs: bool = False
+    pe_ratio: float | None = None
+    exchange: str = ""
+    sector: str = ""
+    industry: str = ""
+    market_cap: float | None = None
+    future_pe: float | None = None
+    future_eps: float | None = None
+    future_price: float | None = None
+    discount_rate_used: float | None = None
+    horizon_years: int = 10
+    current_eps: float | None = None
+    details: dict | None = None
+
+
+def _verdict_from_prices(current: float | None, mos: float | None, value: float | None) -> str:
+    if current is None or mos is None or value is None or value <= 0 or mos <= 0:
+        return "Unknown"
+    if current <= mos * 0.5:
+        return "BARGAIN BUY"
+    if current <= mos:
+        return "BUY"
+    if current <= value:
+        return "WATCH"
+    return "AVOID"
+
+
+def analyze_ticker_safe(
+    ticker: str,
+    *,
+    time_horizon: str = "10y",
+    discount_rate: float = 0.15,
+    mos: float = 0.5,
+    growth_override: float | None = None,
+    valuation_method: str = "model",
+    thresholds: dict | None = None,
+    include_ml: bool = True,
+    light: bool = False,
+    persist: bool = False,
+    fin=None,
+) -> AnalysisResult:
+    """Single shared analysis entry point for Screener, Analyzer, and tests.
+
+    Guarantees:
+      - Never raises (except KeyboardInterrupt / MemoryError)
+      - Never returns None
+      - Same ticker + same arguments → identical result everywhere
+
+    If `fin` is provided, fetch() is skipped (Analyzer passes its already-fetched
+    Financials). Otherwise fetch() runs internally.
+    """
+    # Lazy imports — keeps valuation.py importable without yfinance/EDGAR loaded.
+    from .combined import fetch as _fetch
+    from .big5 import compute_big5
+    from .fetcher import FetchError
+    from .edgar import EdgarTransientError
+
+    tkr = (ticker or "").strip().upper()
+    if not tkr:
+        return AnalysisResult(ticker="", verdict="Error", error="empty ticker")
+
+    # ---- 1. Fetch ----
+    try:
+        if fin is None:
+            fin = _fetch(tkr, light=light, persist=persist)
+    except EdgarTransientError as e:
+        return AnalysisResult(ticker=tkr, verdict="Retry", error=str(e)[:300], transient=True)
+    except FetchError as e:
+        return AnalysisResult(ticker=tkr, verdict="Error", error=str(e)[:300])
+    except Exception as e:
+        return AnalysisResult(ticker=tkr, verdict="Error",
+                              error=f"{type(e).__name__}: {e}"[:300])
+
+    if fin is None or getattr(fin, "eps", None) is None or fin.eps.empty:
+        return AnalysisResult(
+            ticker=tkr, company=getattr(fin, "company_name", "") or tkr,
+            verdict="Error", error="no EPS history",
+            stock_price=getattr(fin, "current_price", None),
+            data_source=getattr(fin, "data_source", ""),
+        )
+
+    # ---- 2. Big 5 ----
+    try:
+        big5 = compute_big5(fin, thresholds=thresholds, time_horizon=time_horizon)
+        score = big5.wonderfulness(time_horizon=time_horizon).overall
+    except Exception as e:
+        return AnalysisResult(
+            ticker=tkr, company=getattr(fin, "company_name", "") or tkr,
+            verdict="Error", error=f"compute_big5: {type(e).__name__}: {e}"[:300],
+            stock_price=getattr(fin, "current_price", None),
+        )
+
+    _all_big5 = {
+        "eps": big5.eps.values, "fcf": big5.fcf.values, "sales": big5.sales.values,
+        "equity": big5.equity.values, "roic": big5.roic.values,
+    }
+
+    # ---- 3. Growth ----
+    if growth_override is not None:
+        growth_rate = float(growth_override)
+    else:
+        try:
+            growth_rate, _ = get_model_growth(fin, _all_big5)
+        except Exception:
+            growth_rate = None
+
+    # ---- 4. Valuation via the router ----
+    raw_eps = float(fin.eps.iloc[-1]) if not fin.eps.empty else None
+    try:
+        res = calculate_intrinsic_value(
+            current_eps=raw_eps,
+            fcf_ttm=float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None,
+            shares_outstanding=fin.shares_outstanding,
+            book_value_per_share=fin.book_value_per_share,
+            dividend_yield=fin.dividend_yield,
+            current_price=fin.current_price,
+            growth_rate=growth_rate,
+            historical_pe=fin.pe_ratio_ttm,
+            discount_rate=discount_rate,
+            mos=mos,
+            valuation_method=valuation_method,
+            big5_values=_all_big5,
+        )
+    except Exception as e:
+        return AnalysisResult(
+            ticker=tkr, company=getattr(fin, "company_name", "") or tkr,
+            score=score, stock_price=getattr(fin, "current_price", None),
+            verdict="Error", error=f"calculate_intrinsic_value: {type(e).__name__}: {e}"[:300],
+        )
+
+    value_price = res.get("intrinsic_value")
+    mos_price = res.get("mos_price")
+    growth_source = res.get("growth_source", "")
+    method = res.get("method", "")
+
+    # ---- 5. 25x guardrail (same rule both pages) ----
+    error = ""
+    if value_price is not None and fin.current_price and fin.current_price > 0:
+        if value_price / fin.current_price > 25:
+            value_price = None
+            mos_price = None
+            error = "Intrinsic value > 25x the market price (discarded)"
+
+    # ---- 6. Verdict ----
+    verdict = _verdict_from_prices(fin.current_price, mos_price, value_price)
+
+    # ---- 7. ML score (optional) ----
+    ml_score = None
+    if include_ml:
+        try:
+            ml_score = _score_ml(_all_big5, fin.pe_ratio_ttm)
+        except Exception:
+            ml_score = None
+
+    _details = res.get("details") or {}
+    _val_obj = _details.get("Value Price") if isinstance(_details, dict) else None
+    future_pe = getattr(_val_obj, "future_pe", None) if _val_obj else None
+    future_eps = getattr(_val_obj, "future_eps", None) if _val_obj else None
+    future_price = getattr(_val_obj, "future_price", None) if _val_obj else None
+
+    return AnalysisResult(
+        ticker=tkr,
+        company=getattr(fin, "company_name", "") or tkr,
+        score=score,
+        stock_price=getattr(fin, "current_price", None),
+        value_price=value_price,
+        mos_price=mos_price,
+        verdict=verdict,
+        growth_rate=growth_rate,
+        growth_source=growth_source,
+        method=method,
+        error=error,
+        transient=False,
+        ml_score=ml_score,
+        big5_values=big5_values_dict(big5),
+        data_source=getattr(fin, "data_source", ""),
+        is_ifrs=(getattr(fin, "taxonomy", "us-gaap") == "ifrs-full"),
+        pe_ratio=getattr(fin, "pe_ratio_ttm", None),
+        exchange=getattr(fin, "exchange", "") or "",
+        sector=getattr(fin, "company_sector", "") or "",
+        industry=getattr(fin, "company_industry", "") or "",
+        market_cap=getattr(fin, "market_cap", None),
+        future_pe=future_pe,
+        future_eps=future_eps,
+        future_price=future_price,
+        discount_rate_used=discount_rate,
+        horizon_years=10,
+        current_eps=raw_eps,
+        details=_details,
+    )
+
+
+def _score_ml(all_big5: dict, pe: float | None) -> float | None:
+    """Load the ML model lazily and return probability × 100, or None."""
+    from pathlib import Path
+    import pandas as pd
+    try:
+        import joblib
+    except Exception:
+        return None
+    model_path = Path("data/moat_ml_model.pkl")
+    if not model_path.exists():
+        return None
+    try:
+        model = joblib.load(model_path)
+    except Exception:
+        return None
+    try:
+        row = pd.DataFrame([{
+            "roic_5y": all_big5["roic"].get(5) or 0,
+            "eps_5y":  all_big5["eps"].get(5) or 0,
+            "fcf_5y":  all_big5["fcf"].get(5) or 0,
+            "sales_5y": all_big5["sales"].get(5) or 0,
+            "pe":      pe or 0,
+        }])
+        return float(model.predict_proba(row)[0][1]) * 100.0
+    except Exception:
+        return None

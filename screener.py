@@ -15,8 +15,8 @@ from data_provider import get_ticker
 from datetime import datetime, timedelta
 
 from moatcheck import compute_big5, fetch
-from moatcheck.valuation import get_model_growth, calculate_intrinsic_value
-from moatcheck.big5 import resolve_thresholds
+from moatcheck.valuation import get_model_growth, calculate_intrinsic_value, analyze_ticker_safe
+from moatcheck.big5 import resolve_thresholds, big5_values_dict, METRIC_LABELS
 from moatcheck.edgar import EdgarTransientError
 from moatcheck.fetcher import FetchError
 from moatcheck.tickerlist import (
@@ -288,25 +288,6 @@ def _save_screener_cache(cache: dict[str, dict]) -> None:
         tmp.write_text(payload, encoding="utf-8")
         tmp.replace(SCREENER_CACHE)
 
-
-_METRIC_LABELS = {
-    "roic": "ROIC", "sales": "Sales", "eps": "EPS", "equity": "Equity (BVPS)", "fcf": "Free Cash Flow",
-    "cash_conversion": "Cash Conversion Ratio", "discount_fcf": "Discount to Fair Value (FCF)",
-    "discount_np": "Discount to Fair Value (NP)",
-}
-
-
-def _big5_values(b) -> dict:
-    """Growth numbers per metric and window. They do not depend on the pass/fail thresholds, so
-    they are cached and the score is recomputed from them whenever the thresholds change."""
-    out: dict = {}
-    for key in _METRIC_LABELS:
-        m = getattr(b, key, None)
-        if m is not None:
-            out[key] = {str(w): v for w, v in m.values.items()}
-    return out
-
-
 def score_from_values(vals: dict | None, thresholds: dict | None, time_horizon: str = "10y") -> float | None:
     from moatcheck.big5 import Big5Result, MetricResult, _windows_for
 
@@ -318,7 +299,7 @@ def score_from_values(vals: dict | None, thresholds: dict | None, time_horizon: 
     def mk(key: str) -> MetricResult:
         v = vals.get(key) or {}
         return MetricResult(
-            label=_METRIC_LABELS[key],
+            label=METRIC_LABELS[key],
             values={w: v.get(str(w)) for w in windows},
             passes=False,
         )
@@ -617,144 +598,109 @@ def _error_row(ticker: str, err: Exception, transient: bool) -> ScreenerRow:
         transient=transient,
     )
 
-def analyze_ticker(ticker: str, thresholds: dict | None, time_horizon: str = "10y", discount_rate: float = 0.15, mos: float = 0.5,) -> ScreenerRow:
-    """Full MoatCheck analysis of one ticker. Pure (no Streamlit), so it can be tested and reused."""
-    try:
-        fin = fetch(ticker, light=False, persist=False)
-         # Drop foreign filers (20-F filers using IFRS)
-        if getattr(fin, "taxonomy", "us-gaap") == "ifrs-full":
-            _log_dropped(ticker, fin.company_name or ticker, "Foreign Filer (IFRS)")
-            return None
-        
-        big5 = compute_big5(fin, thresholds=thresholds, time_horizon=time_horizon)
-        score = big5.wonderfulness(time_horizon=time_horizon).overall
-        
-        # If the company is fundamentally poor, don't waste time valuing it or caching it. Skip saving this row entirely to save memory and cache space
-        if score is None or score < MIN_SCREENER_SCORE:
-            return None  
+def analyze_ticker(
+    ticker: str,
+    thresholds: dict | None,
+    time_horizon: str = "10y",
+    discount_rate: float = 0.15,
+    mos: float = 0.5,
+) -> ScreenerRow | None:
+    """Full MoatCheck analysis — thin wrapper over analyze_ticker_safe().
 
-        current_eps = positive_eps(fin)
+    Keeps the Screener-specific behaviors:
+      - returns None for IFRS filers / low-score tickers (so they don't enter
+        the results table)
+      - returns a _error_row for transient (retry) / fetch failures
+      - everything else maps AnalysisResult -> ScreenerRow
+    """
+    res = analyze_ticker_safe(
+        ticker,
+        time_horizon=time_horizon,
+        discount_rate=discount_rate,
+        mos=mos,
+        valuation_method="model",
+        thresholds=thresholds,
+        include_ml=True,
+        light=False,
+        persist=False,
+    )
 
-        historical_pe = fin.pe_ratio_ttm
-        if historical_pe is not None and (historical_pe <= 0 or historical_pe > 200):
-            historical_pe = None
+    # 1. IFRS filer — drop (preserved from the old Screener behavior)
+    # is_ifrs is always False today (financials has no taxonomy), so this is
+    # the same no-op it has always been.
+    if getattr(res, "is_ifrs", False):
+        _log_dropped(ticker, res.company or ticker, "Foreign Filer (IFRS)")
+        return None
 
-        # 1. Use the central helper to determine the Model growth rate
-        _all_big5 = {"eps": big5.eps.values,"fcf": big5.fcf.values,"sales": big5.sales.values,"equity": big5.equity.values,"roic": big5.roic.values,}
-
-        _growth_rate, _model_source = get_model_growth(fin, _all_big5)
-        #print(f"DEBUG: {ticker} growth rate = {_growth_rate} ({_model_source}), time_horizon = {time_horizon}")
-        
-        # 2. Call the central router
-        res = calculate_intrinsic_value(
-            current_eps=current_eps,
-            fcf_ttm=float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None,
-            shares_outstanding=fin.shares_outstanding,
-            book_value_per_share=fin.book_value_per_share,
-            dividend_yield=fin.dividend_yield,
-            current_price=fin.current_price,
-            growth_rate=_growth_rate,
-            valuation_method="model",   # <--- This is the strategy switch
-            discount_rate=discount_rate,
-            mos=mos,
-            historical_pe=historical_pe,
-            big5_values=_all_big5,
-        )
-
-        # 3. Extract the values directly from the returned dict
-        value_price_val = res.get("intrinsic_value")
-        mos_price_val = res.get("mos_price")
-
-         # 4. Get the actual growth source from the router
-        _actual_source = res.get("growth_source", "unknown")
-        
-        # 5. Fallback just in case a route doesn't return mos_price
-        if mos_price_val is None and value_price_val:
-            mos_price_val = value_price_val * (1 - mos)
-        
-        # Get the actual growth rate used from the "Value Price" object        
-        _g_used = _growth_rate
-
-        # Capture why valuation failed ---
-        _val_error = None
-        if value_price_val is None:
-            if current_eps is None or current_eps <= 0:
-                _val_error = "Negative or missing EPS"
-            elif _growth_rate is None:
-                _val_error = "Missing Growth (EPS, FCF, Sales, BVPS, ROIC)"
-            else:
-                _val_error = f"Valuation failed: {res.get('method', 'unknown')}"
-
-        # An intrinsic value more than 25x the market price is almost always bad input data.
-        if value_price_val is not None and fin.current_price and fin.current_price > 0:
-            if value_price_val / fin.current_price > 25:
-                value_price_val = None
-                mos_price_val = None
-                _val_error = "Intrinsic value > 25x the market price is almost always bad input data - anyway confirm manually."
-        # 1. Evaluate the verdict
-        verdict = verdict_price(fin.current_price, mos_price_val, value_price_val)
-
-         # 2. Format the diagnostic text (this is NOT an error)
-        _g_txt = f"g={_g_used * 100:.1f}%" if _g_used is not None else "g=n/a"
-        if "Fallback" in _actual_source:
-            _g_txt = f"{_g_txt} | {_actual_source}"
-        
-        # 3. Only put REAL errors in the error column
-        if _val_error:
-            final_error = f"{_val_error} | {_g_txt}"
-        else:
-            final_error = None  # <--- Crucial change        
-
-        exch = fin.exchange
-        t_up = ticker.upper()
-        if t_up.endswith(".NS"):
-            exch = "NSE"
-        elif t_up.endswith(".BO"):
-            exch = "BSE"
-        else:
-            exch = EXCHANGE_DISPLAY.get(str(exch).upper(), exch)
-
-         # --- ML PREDICTION ---
-        ml_prob = None
-        if ML_MODEL is not None:
-            try:
-                # Build the feature row (must match training data columns exactly)
-                _ml_features = pd.DataFrame([{
-                    "roic_5y": _all_big5["roic"].get(5) or 0,
-                    "eps_5y": _all_big5["eps"].get(5) or 0,
-                    "fcf_5y": _all_big5["fcf"].get(5) or 0,
-                    "sales_5y": _all_big5["sales"].get(5) or 0,
-                    "pe": historical_pe or 0
-                }])
-                # Predict probability of class 1 (beat market)
-                ml_prob = float(ML_MODEL.predict_proba(_ml_features)[0][1]) * 100
-            except Exception as e:
-                print(f"[ML] Failed for {ticker}: {e}")
-
+    # 2. Transient failure — surface as Retry row (not cached)
+    if res.transient:
         return ScreenerRow(
-            company=fin.company_name or ticker,
-            ticker=fin.ticker,
-            score=score,
-            stock_price=fin.current_price,
-            value_price=value_price_val,
-            mos_price=mos_price_val,
-            verdict=verdict,
-            pe_ratio=fin.pe_ratio_ttm,
-            exchange=exch,
-            sector=fin.company_sector or None,
-            industry=fin.company_industry or None,
-            market_cap=fin.market_cap,
-            error=final_error,
-            big5_values=_big5_values(big5),
-            growth_info=_g_txt,
-            ml_score=ml_prob, # ML prediction score (probability of beating the market)
+            company=ticker, ticker=ticker,
+            score=None, stock_price=None, value_price=None, mos_price=None,
+            verdict="Retry",
+            error=(res.error or "")[:300],
+            transient=True,
         )
-    except EdgarTransientError as e:
-        return _error_row(ticker, e, transient=True)
-    except FetchError as e:
-        return _error_row(ticker, e, transient=False)
-    except Exception as e:      # unexpected bug: report it, but do not let one ticker stop the scan
-        return _error_row(ticker, f"{type(e).__name__}: {e}", transient=False)
+
+    # 3. Hard failure with no score — Error row
+    if res.score is None:
+        return ScreenerRow(
+            company=res.company or ticker,
+            ticker=res.ticker or ticker,
+            score=None,
+            stock_price=res.stock_price,
+            value_price=None,
+            mos_price=None,
+            verdict="Error",
+            error=(res.error or "")[:300],
+            transient=False,
+        )
+
+    # 4. Score cutoff — drop low-quality tickers (no Screener row)
+    if res.score < MIN_SCREENER_SCORE:
+        return None
+
+    # 5. Success — map AnalysisResult -> ScreenerRow
+    exch = None
+    if res.exchange:
+        exch = EXCHANGE_DISPLAY.get(str(res.exchange).upper(), res.exchange)
+    t_up = ticker.upper()
+    if t_up.endswith(".NS"):
+        exch = "NSE"
+    elif t_up.endswith(".BO"):
+        exch = "BSE"
+
+    # growth_info: same format the old Screener produced ("g=X.X% | Source")
+    _g_rate = res.growth_rate
+    _g_src = res.growth_source or ""
+    _g_txt = f"g={_g_rate * 100:.1f}%" if _g_rate is not None else "g=n/a"
+    if "Fallback" in _g_src:
+        _g_txt = f"{_g_txt} | {_g_src}"
+
+    # final_error: same format as the old Screener — error text + growth info
+    if res.error:
+        final_error = f"{res.error} | {_g_txt}"
+    else:
+        final_error = None
+
+    return ScreenerRow(
+        company=res.company or ticker,
+        ticker=res.ticker or ticker,
+        score=res.score,
+        stock_price=res.stock_price,
+        value_price=res.value_price,
+        mos_price=res.mos_price,
+        verdict=res.verdict,
+        pe_ratio=res.pe_ratio if hasattr(res, "pe_ratio") else None,
+        exchange=exch,
+        sector=res.sector if hasattr(res, "sector") else None,
+        industry=res.industry if hasattr(res, "industry") else None,
+        market_cap=res.market_cap if hasattr(res, "market_cap") else None,
+        error=final_error,
+        big5_values=res.big5_values,
+        growth_info=_g_txt,
+        ml_score=res.ml_score,
+    )
 
 
 def _worker_init(sec_rate: float) -> None:

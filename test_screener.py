@@ -1,14 +1,18 @@
+
+import streamlit as st
+import warnings
+import logging
+warnings.filterwarnings('ignore')
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+logging.getLogger("urllib3").setLevel(logging.CRITICAL)
+logging.getLogger("streamlit.runtime.caching.cache_data_api").setLevel(logging.ERROR)
+
 import sys
 import time
 import pandas as pd
 from screener import analyze_ticker, _load_screener_cache, MIN_SCREENER_SCORE
 import traceback
 
-import warnings
-import logging
-warnings.filterwarnings('ignore')
-logging.getLogger("yfinance").setLevel(logging.CRITICAL)
-logging.getLogger("urllib3").setLevel(logging.CRITICAL)
 
 def main():
     print("🚀 Starting Standalone Screener Tester...")
@@ -28,7 +32,8 @@ def main():
     print(f"📊 Loaded {len(df):,} total tickers, {len(equities):,} are potential equities.")
 
     # 2. Pick a sample to test (Focusing on ones with positive EPS to trigger the ML model)
-    test_tickers = ["MSFT", "AAPL", "KO", "NVDA"]
+    #test_tickers = ["MSFT", "AAPL", "KO", "NVDA", "HRMY", "ASIC", "AGLM", "APMD", "ALL"]
+    test_tickers = ["MSFT", "AGNC", "AIFU", "AVEX"]
 
     
     # 2. Pick a sample to test
@@ -53,7 +58,13 @@ def main():
     for ticker in test_tickers:
         try:
             # Call the exact same function the app calls
-            row = analyze_ticker(ticker, thresholds=None, time_horizon="10y")
+            row = analyze_ticker(
+                ticker,
+                thresholds=None,
+                time_horizon="10y",
+                discount_rate=0.15,
+                mos=0.5,
+            )
             
             if row is None:
                 print(f"{ticker:<8} | {'-':<6} | {'DROPPED':<10} | {'-':<9} | {'-':<9} | {'-':<9} | {'Filtered out (Score < 5 or IFRS)'}")

@@ -32,6 +32,24 @@ _TRANSIENT_HINTS = (
     "timeout", "timed out", "connection", "502", "503", "504",
 )
 
+def _ensure_price(fin: Financials, ticker: str) -> Financials:
+    """If `fin.current_price` is missing, fetch the last close from Yahoo history
+    and store it. This keeps the 25x valuation guardrail working uniformly across
+    all callers (Screener, Analyzer, etc.).
+    """
+    if getattr(fin, "current_price", None) and fin.current_price > 0:
+        return fin
+    try:
+        from data_provider import get_ticker
+        h = get_ticker(ticker).history(period="5d")
+        if h is not None and not h.empty:
+            px = float(h["Close"].iloc[-1])
+            if px > 0:
+                return replace(fin, current_price=px)
+    except Exception:
+        pass
+    return fin
+
 def _is_transient_yahoo_exc(exc: BaseException) -> bool:
     cls_name = type(exc).__name__.lower()
     msg = f"{exc} {exc.__cause__ or ''}".lower()
@@ -152,7 +170,7 @@ def _info_snapshot(ticker: str) -> "Financials | None":
     empty = pd.Series(dtype=float)
     price = _num(info.get("currentPrice")) or _num(info.get("regularMarketPrice"))
     dy = _num(info.get("dividendYield"))
-    return Financials(
+    return _ensure_price(Financials(
         ticker=ticker.upper(),
         revenue=empty, net_income=empty, eps=empty, equity=empty,
         shares=empty, operating_cash_flow=empty, capex=empty,
@@ -176,7 +194,7 @@ def _info_snapshot(ticker: str) -> "Financials | None":
         exchange=info.get("exchange", "") or info.get("fullExchangeName", ""),
         data_source="yfinance-snapshot",
         **_analyst_fields(info),
-    )
+    ), ticker)
 
 
 def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
@@ -234,7 +252,7 @@ def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
             _dy = float(_dy) / 100.0 if _dy is not None else None
 
             empty = pd.Series(dtype=float)
-            snapshot = Financials(
+            snapshot = _ensure_price(Financials(
                 ticker=ticker.upper(),
                 revenue=empty, net_income=empty, eps=empty, equity=empty,
                 shares=empty, operating_cash_flow=empty, capex=empty,
@@ -264,7 +282,7 @@ def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
                 week52_high=_num(info.get("fiftyTwoWeekHigh")),
                 week52_low=_num(info.get("fiftyTwoWeekLow")),
                 **_analyst_fields(info),
-            )
+            ), ticker)
         except Exception:
             snapshot = None  # truly no snapshot; EDGAR-only branch below
 
@@ -304,7 +322,7 @@ def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
             from data_provider import get_ticker
             info = get_ticker(ticker).info or {}
             empty = pd.Series(dtype=float)
-            return Financials(
+            return _ensure_price(Financials(
                 ticker=ticker.upper(),
                 revenue=empty, net_income=empty, eps=empty, equity=empty,
                 shares=empty, operating_cash_flow=empty, capex=empty,
@@ -320,7 +338,7 @@ def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
                 exchange=info.get("exchange") or "",
                 data_source="fallback_info",
                 data_source_note=f"No SEC filings or Yahoo statements. ({edgar_err})",
-            )
+            ), ticker)
         except Exception:
             raise FetchError(str(snapshot_err) if snapshot_err else str(edgar_err))
 
@@ -411,7 +429,7 @@ def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
         if snapshot.data_source_note:
             note = f"{snapshot.data_source_note} {note}"
 
-        return replace(
+        return _ensure_price(replace(
             snapshot,
             revenue=rev,
             net_income=ni,
@@ -426,7 +444,7 @@ def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
             ebit=ebit_s,
             data_source="edgar+yfinance",
             data_source_note=note,
-        )
+        ), ticker)
 
     # ---- EDGAR-only (yfinance snapshot genuinely unavailable) ----
     if edgar is not None and snapshot is None:
@@ -465,7 +483,7 @@ def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
         except Exception:
             pass
 
-        return Financials(
+        return _ensure_price(Financials(
             ticker=edgar.ticker,
             revenue=edgar.revenue,
             net_income=edgar.net_income,
@@ -503,7 +521,7 @@ def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
                 f"Data: SEC EDGAR only ({edgar.years_available} yrs) "
                 f"+ Yahoo Finance metadata (sector, summary, price)."
             ),
-        )
+        ), ticker)
 
     # ---- yfinance-only (EDGAR unavailable: recent IPO, non-SEC filer, etc.) ----
     reason = str(edgar_err) if edgar_err else "unknown"
@@ -514,4 +532,4 @@ def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
     )
     if snapshot.data_source_note:
         note = f"{snapshot.data_source_note} {note}"
-    return replace(snapshot, data_source="yfinance", data_source_note=note)
+    return _ensure_price(replace(snapshot, data_source="yfinance", data_source_note=note), ticker)

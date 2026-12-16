@@ -11,7 +11,10 @@ import warnings
 import logging
 from data_provider import get_ticker
 from investments import _metric_html, get_holding_tickers
-from moatcheck.valuation import get_ui_growth_rate, get_model_growth, calculate_intrinsic_value, eps_median_growth
+from moatcheck.valuation import (
+    get_ui_growth_rate, get_model_growth, calculate_intrinsic_value,
+    eps_median_growth, analyze_ticker_safe,
+)
 from moatcheck import (
     Big5Result, Financials, compute_big5, dcf_two_stage, debt_to_fcf, fetch, 
     graham_formula, graham_number, payback_time, peg_fair_value, peter_lynch_fair, value_price
@@ -245,6 +248,9 @@ def render_analyzer() -> None:
             if _label: st.markdown(f'<div style="color:#9aa0a6; font-size:0.85rem; text-transform:uppercase; letter-spacing:0.05em; margin-bottom:0.5rem;">{_label}</div>', unsafe_allow_html=True)
             if fin.company_summary: st.markdown(_first_n_sentences(fin.company_summary, 2))
             else: st.caption("Detailed summary unavailable for this ticker (common for foreign filers and small caps).")
+    else:
+        with st.expander("Company Summary:", expanded=False):
+            st.caption("Company Description not available for this ticker (Yahoo metadata unavailable).")
 
     if fin.exchange in ("NSE", "BSE"): st.caption(f"🇮🇳 Listed on {fin.exchange} (₹ INR)")
     elif fin.exchange: st.caption(f"US Listed on {fin.exchange}  ($ USD)")
@@ -335,50 +341,47 @@ def render_analyzer() -> None:
     selected_growth_mode = st.session_state.get("valuation_growth_mode", _MODEL_MODE)
     
     val = st.session_state.get("valuation_growth_result")
+
+    # Resolve the radio button to a growth override (None = use Model growth)
     if selected_growth_mode == _MODEL_MODE:
-                calc_growth = _cached_model_growth
+        _growth_override = None
     else:
-        calc_growth = get_ui_growth_rate(mode=selected_growth_mode, fin=fin, big5_values=_all_big5, custom_pct=float(st.session_state.get("custom_growth_rate", 0) or 0))
-    
+        _growth_override = get_ui_growth_rate(
+            mode=selected_growth_mode, fin=fin,
+            big5_values=_all_big5,
+            custom_pct=float(st.session_state.get("custom_growth_rate", 0) or 0),
+        )
+
     if val is None:
-        # Determine if this is a custom input
-        _is_custom = (selected_growth_mode == "Custom")
-        #st.write({"Selected mode": selected_growth_mode,"Actual growth passed to valuation": calc_growth,"Actual growth percentage": f"{calc_growth * 100:.6f}%" if calc_growth is not None else None,"Big5 EPS growth": big5_eps_g,"Model growth": _model_growth(),})
-        print("\n" + "-" * 60)
-        print(f"[DEBUG analyzer.py] Ticker: {fin.ticker} | Data Source: {fin.data_source}")
-        print(f"  fin.eps series      :\n{fin.eps.tail(5)}")
-        print(f"  _eps_ttm_raw        : {_eps_ttm_raw}")
-        print(f"  headline_eps_ttm    : {getattr(fin, 'headline_eps_ttm', None)}")
-        print(f"  fin.pe_ratio_ttm    : {fin.pe_ratio_ttm}")
-        print(f"  fin.current_price   : {fin.current_price}")
-        print(f"  selected_growth_mode: {selected_growth_mode}")
-        print(f"  calc_growth         : {calc_growth} | _is_custom: {_is_custom}")
-        print(f"  big5_eps_g          : {big5_eps_g} | model_g: {_cached_model_growth}")
-        print(f"  discount_rate       : {st.session_state.get('valuation_discount_rate', 0.15)}")
-        print("-" * 60)
-        val_res = calculate_intrinsic_value(
-            current_eps=eps_for_valuation,
-            fcf_ttm=float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None,
-            shares_outstanding=fin.shares_outstanding,
-            book_value_per_share=fin.book_value_per_share,
-            dividend_yield=fin.dividend_yield,
-            current_price=fin.current_price,
-            growth_rate=calc_growth,
-            historical_pe=fin.pe_ratio_ttm,
+        _res = analyze_ticker_safe(
+            symbol,
+            fin=fin,
+            time_horizon="10y",
             discount_rate=st.session_state.get("valuation_discount_rate", 0.15),
             mos=st.session_state.get("valuation_mos_pct", 50) / 100.0,
+            growth_override=_growth_override,
             valuation_method="model",
-            big5_values=_all_big5,
-            is_custom_growth=_is_custom,)
+            include_ml=False,
+        )
         
-        # Check if it's the Model path (Value Price) or the Median path (DCF/Fallback)
-        if val_res["details"] and "Value Price" in val_res["details"]:
-            val = val_res["details"]["Value Price"]
+        print(
+            f"[ANALYZER] {symbol} | mode={selected_growth_mode} | "
+            f"growth_override={_growth_override} | "
+            f"verdict={_res.verdict} | value={_res.value_price} | "
+            f"mos={_res.mos_price} | growth={_res.growth_rate} | "
+            f"source={_res.growth_source} | method={_res.method} | "
+            f"error={_res.error!r} | "
+            f"details_keys={list((_res.details or {}).keys())}"
+        )
+
+        if _res.details and "Value Price" in _res.details:
+            val = _res.details["Value Price"]
             st.session_state["valuation_calculated_mode"] = selected_growth_mode
-        elif val_res.get("intrinsic_value") is not None:
-            # Create a compatibility wrapper for the Median/DCF path
-            from dataclasses import dataclass
-            @dataclass
+        elif _res.value_price is not None:
+            # Median fallback path (negative EPS / no Model result) — build the
+            # lightweight wrapper the UI expects
+            from dataclasses import dataclass as _dc
+            @_dc
             class FallbackVal:
                 value_price: float
                 mos_price: float
@@ -391,19 +394,20 @@ def render_analyzer() -> None:
                 growth_source: str = "Median Fallback"
                 current_eps: float = 0.0
 
-            # Use the growth rate actually calculated, or fallback to 0
-            _actual_g = calc_growth if calc_growth else 0.0
             val = FallbackVal(
-                value_price=val_res["intrinsic_value"],
-                mos_price=val_res.get("mos_price") or (val_res["intrinsic_value"] * (1 - st.session_state.get("valuation_mos_pct", 50) / 100.0)),
-                growth_rate=_actual_g,
-                growth_source=val_res.get("growth_source", "Median Fallback"),
-                current_eps=_eps_ttm_raw
+                value_price=_res.value_price,
+                mos_price=_res.mos_price or (_res.value_price * (1 - st.session_state.get("valuation_mos_pct", 50) / 100.0)),
+                growth_rate=_res.growth_rate if _res.growth_rate is not None else 0.0,
+                growth_source=_res.growth_source or "Median Fallback",
+                current_eps=_res.current_eps or 0.0,
             )
             st.session_state["valuation_calculated_mode"] = "Median (Fallback)"
-            
+
         if val is not None:
             st.session_state["valuation_growth_result"] = val
+            print(f"[ANALYZER] {symbol} | val SET -> value={val.value_price} growth={val.growth_rate}")
+        else:
+            print(f"[ANALYZER] {symbol} | val STAYED None (no value_price, no details)")
     
     _VERDICT_TOOLTIPS = {
         "BARGAIN BUY": "Current price is at or below 50% of the MOS Buy Price...",
@@ -450,8 +454,9 @@ def render_analyzer() -> None:
         tip = tip_raw.replace('"', "&quot;")
         col.markdown(f'<div style="color: rgba(250,250,250,0.6); font-size: 0.875rem;">Verdict <span title="{tip}" style="cursor: help; color: #4CAF50; margin-left: 4px; font-size: 0.9rem;">&#9432;</span></div><div style="font-size: 2.0rem; font-weight: 400; line-height: 1.2; color: {_COLOR_HEX[color]};">{verdict}</div><div style="font-size: 0.72rem; color: #9aa0a6; line-height: 1.3; margin-top: 0.2rem;">{detail}</div>', unsafe_allow_html=True)
 
+    _res = None
     if val is None:
-        if getattr(val_res, "growth_source", "").startswith("Runway Check"):
+        if _res and getattr(_res, "growth_source", "").startswith("Runway Check"):
             st.info(f"ℹ️ **Negative EPS detected.** The EPS growth model doesn't apply. Scroll down to the **DCF Method Valuation** and **Other Intrinsic Value Methods** sections below to see the cash-flow based valuations.")
         else:
             _has_positive_eps = (not fin.eps.empty) and bool((fin.eps > 0).any())
@@ -481,7 +486,9 @@ def render_analyzer() -> None:
     top2.metric("Market Cap", _fmt_money(fin.market_cap, fin.exchange, fin.ticker))
     
     _eps_sub = ""
-    if getattr(fin, "headline_eps_ttm", None) is not None and abs(fin.headline_eps_ttm - _eps_ttm) / abs(_eps_ttm) > 0.02:
+    if (_eps_ttm is not None and _eps_ttm != 0
+        and getattr(fin, "headline_eps_ttm", None) is not None
+        and abs(fin.headline_eps_ttm - _eps_ttm) / abs(_eps_ttm) > 0.02):
         _eps_sub = f"Non-GAAP: {_fmt_money(fin.headline_eps_ttm, fin.exchange or 'USD')}"
 
     top3.markdown(_metric_html("EPS (Diluted)", _fmt_money(_eps_ttm, fin.exchange or "USD"), sub=_eps_sub, sub_color="#9aa0a6", help_text="Diluted EPS is pulled directly from the SEC 10-K/10-Q income statement (GAAP). Non-GAAP is Yahoo's headline adjusted EPS."), unsafe_allow_html=True)
@@ -734,7 +741,7 @@ def render_analyzer() -> None:
 
     _fcf_ttm_dcf = float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None
     # Use the growth rate from the radio button (or custom input), not the historical Big 5
-    _growth_dcf = calc_growth if calc_growth is not None else big5_eps_g
+    _growth_dcf = _growth_override if _growth_override is not None else big5_eps_g
     _dcf_val = dcf_two_stage(fcf_ttm=_fcf_ttm_dcf, shares_out=fin.shares_outstanding, current_price=fin.current_price, growth_rate=_growth_dcf, discount_rate=dcf_discount, terminal_growth=dcf_terminal)
     if _dcf_val is None: st.info("DCF not computable — needs positive TTM free cash flow and shares outstanding.")
     else:

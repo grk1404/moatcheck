@@ -646,3 +646,33 @@ def compute_big5(
         discount_np=disc_np_metric,
         time_horizon=time_horizon,
     )
+
+# ============================================================
+# Shared Big5 → dict serialization (moved from screener.py)
+# ============================================================
+
+METRIC_LABELS = {
+    "roic": "ROIC",
+    "sales": "Sales",
+    "eps": "EPS",
+    "equity": "Equity (BVPS)",
+    "fcf": "Free Cash Flow",
+    "cash_conversion": "Cash Conversion Ratio",
+    "discount_fcf": "Discount to Fair Value (FCF)",
+    "discount_np": "Discount to Fair Value (NP)",
+}
+
+
+def big5_values_dict(big5) -> dict:
+    """Serialize a Big5Result into a plain dict: {metric_key: {window_str: value}}.
+
+    Values are the raw per-window numbers (CAGR fractions or period-average
+    for ROIC), independent of pass/fail thresholds, so the dict can be cached
+    and re-scored later when thresholds change.
+    """
+    out: dict = {}
+    for key in METRIC_LABELS:
+        m = getattr(big5, key, None)
+        if m is not None:
+            out[key] = {str(w): v for w, v in m.values.items()}
+    return out

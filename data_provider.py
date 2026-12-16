@@ -37,18 +37,9 @@ def get_ticker(symbol: str, session=None, prefer_cache: bool = True):
             if active_session is not None:
                 return yfc.Ticker(symbol, session=active_session)
             return yfc.Ticker(symbol)
-        except TypeError as exc:
-            # Catches pandas 3.x / Python 3.14 tz_localize and isinstance errors in yfc
-            logger.warning(
-                "yfinance_cache failed for %s (%s); falling back to yfinance.Ticker.",
-                symbol,
-                exc,
-            )
+        except TypeError:
+            pass # pandas 3.x incompatibility — fall through to plain yfinance
         except Exception as exc:
-            logger.warning(
-                "Unexpected yfinance_cache error for %s (%s); falling back to yfinance.Ticker.",
-                symbol,
-                exc,
-            )
+             pass   # any other yfc failure — fall through
 
     return _build_yf_ticker(symbol, session=active_session)
