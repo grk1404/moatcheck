@@ -504,8 +504,7 @@ class AnalysisResult:
     growth_source: str = ""
     method: str = ""
     error: str = ""
-    transient: bool = False
-    ml_score: float | None = None
+    transient: bool = False    
     big5_values: dict | None = None
     data_source: str = ""
     is_ifrs: bool = False
@@ -654,14 +653,6 @@ def analyze_ticker_safe(
     # ---- 6. Verdict ----
     verdict = _verdict_from_prices(fin.current_price, mos_price, value_price)
 
-    # ---- 7. ML score (optional) ----
-    ml_score = None
-    if include_ml:
-        try:
-            ml_score = _score_ml(_all_big5, fin.pe_ratio_ttm)
-        except Exception:
-            ml_score = None
-
     _details = res.get("details") or {}
     _val_obj = _details.get("Value Price") if isinstance(_details, dict) else None
     future_pe = getattr(_val_obj, "future_pe", None) if _val_obj else None
@@ -681,7 +672,6 @@ def analyze_ticker_safe(
         method=method,
         error=error,
         transient=False,
-        ml_score=ml_score,
         big5_values=big5_values_dict(big5),
         data_source=getattr(fin, "data_source", ""),
         is_ifrs=(getattr(fin, "taxonomy", "us-gaap") == "ifrs-full"),
@@ -698,31 +688,3 @@ def analyze_ticker_safe(
         current_eps=raw_eps,
         details=_details,
     )
-
-
-def _score_ml(all_big5: dict, pe: float | None) -> float | None:
-    """Load the ML model lazily and return probability × 100, or None."""
-    from pathlib import Path
-    import pandas as pd
-    try:
-        import joblib
-    except Exception:
-        return None
-    model_path = Path("data/moat_ml_model.pkl")
-    if not model_path.exists():
-        return None
-    try:
-        model = joblib.load(model_path)
-    except Exception:
-        return None
-    try:
-        row = pd.DataFrame([{
-            "roic_5y": all_big5["roic"].get(5) or 0,
-            "eps_5y":  all_big5["eps"].get(5) or 0,
-            "fcf_5y":  all_big5["fcf"].get(5) or 0,
-            "sales_5y": all_big5["sales"].get(5) or 0,
-            "pe":      pe or 0,
-        }])
-        return float(model.predict_proba(row)[0][1]) * 100.0
-    except Exception:
-        return None

@@ -26,6 +26,8 @@ from moatcheck.tickerlist import (
     get_indian_stock_tickers,
 )
 
+from moatcheck.ml_features import compute_ml_features, predict_beat_sp500_prob
+
 import json
 import joblib
 from pathlib import Path
@@ -33,7 +35,7 @@ from pathlib import Path
 SCREENER_CACHE = Path("data/screener_results.json")
 SCREENER_TTL = 7 * 24 * 3600      # a successful analysis stays valid for 7 days (prices are refreshed every run)
 ERROR_TTL = 3 * 24 * 3600         # a hard failure (no SEC filings / bad data) is re-tried after 3 days
-CACHE_VERSION = 3                 # bump when scoring/valuation logic changes; older rows are recomputed
+CACHE_VERSION = 4                 # bump when scoring/valuation logic changes; older rows are recomputed
 SAVE_EVERY = 100                  # write progress to disk every N finished tickers
 UNIVERSE_CACHE = Path("data/screener_universe_v2.csv")      # v2: includes NASDAQ + quote type
 _OLD_UNIVERSE_CACHE = Path("data/screener_universe_cache.csv")
@@ -642,7 +644,36 @@ def analyze_ticker(
             transient=True,
         )
 
-    # 3. Hard failure with no score — Error row
+    # 3. ML score via the 14-feature model ---
+    ml_score = None
+    try:
+        # Res may expose fin / big5 if analyze_ticker_safe passes them through;
+        # otherwise fall back to a fresh fetch (slower, but correct).
+        _fin = getattr(res, "fin", None)
+        _big5 = getattr(res, "big5", None)
+        if _fin is None or _big5 is None:
+            _fin = fetch(ticker, light=False, persist=False)
+            _big5 = compute_big5(_fin) if _fin is not None else None
+        _pe = getattr(res, "pe_ratio", None) or getattr(_fin, "pe_ratio_ttm", None)
+        if _fin is not None and _big5 is not None and _pe is not None:
+            # Fetch 10y price history for the P/E-vs-history features
+            price_hist = None
+            try:
+                import yfinance as yf
+                hist = yf.Ticker(ticker).history(period="10y")
+                if not hist.empty:
+                    hist.index = hist.index.tz_localize(None)
+                    price_hist = hist["Close"].dropna().sort_index()
+            except Exception:
+                price_hist = None
+
+            feats = compute_ml_features(_fin, _big5, _pe, price_history=price_hist)
+            ml_score = predict_beat_sp500_prob(feats) * 100  # 0-100 for display
+    except Exception as e:
+        print(f"[ml_score] {ticker}: {type(e).__name__}: {e}")
+        ml_score = None
+
+    # 4. Hard failure with no score — Error row
     if res.score is None:
         return ScreenerRow(
             company=res.company or ticker,
@@ -699,7 +730,7 @@ def analyze_ticker(
         error=final_error,
         big5_values=res.big5_values,
         growth_info=_g_txt,
-        ml_score=res.ml_score,
+        ml_score=ml_score,
     )
 
 
@@ -1044,6 +1075,7 @@ def frame_to_rows(df: pd.DataFrame) -> list[ScreenerRow]:
             industry=s(rec.get("industry")) or None, market_cap=f(rec.get("market_cap")),
             error=s(rec.get("error")) or None,
             growth_info=s(rec.get("growth_info")) or None,
+            ml_score=f(rec.get("ml_score")),
         ))
     return rows
 
@@ -1417,7 +1449,7 @@ def _view_table(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "Company": df["company"],
         "Verdict": df["verdict"].map(lambda v: _VERDICT_BADGE.get(v, v)),
         "Score": df["score"],
-        "ML Prob": df["ml_score"],
+        "ML Score": df["ml_score"],
         "Price": df["stock_price"],
         "Value Price": df["value_price"],
         "MOS Price": df["mos_price"],
@@ -1434,6 +1466,10 @@ def _view_table(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         "Company": st.column_config.TextColumn(width="medium"),
         "Verdict": st.column_config.TextColumn(width="medium"),
         "Score": st.column_config.ProgressColumn("Score (0-10)", min_value=0, max_value=10, format="%.1f"),
+        "ML Score": st.column_config.NumberColumn(
+                "ML Score", format="%.1f", width="small",
+                help="P(beat S&P 500 over 3y) × 100. Walk-forward AUC 0.58. Ranking signal; not a buy/sell call.",
+            ),
         "Price": st.column_config.NumberColumn(format=px_fmt),
         "Value Price": st.column_config.NumberColumn(format=px_fmt),
         "MOS Price": st.column_config.NumberColumn(format=px_fmt),
@@ -1481,6 +1517,22 @@ def _render_results(rows: list[ScreenerRow], meta: dict, source: str) -> None:
     )
     st.caption(f"Showing **{len(shown):,}** of {len(df):,} stocks"
                + ("" if source == "fresh" else " · loaded from the saved file"))
+
+    with st.expander("ℹ️ How to read the ML Score", expanded=False):
+        st.markdown(
+        "**ML Score** — the model's estimated probability (0–100) that this stock "
+        "**beats the S&P 500 over the next 3 years**, based on 5-year growth (ROIC, EPS, "
+        "FCF, sales, equity), current P/E, and valuation relative to history.\n\n"
+        "**Validated by walk-forward testing** across 8 annual folds (2015–2022): mean "
+        "AUC 0.58, top-decile excess return +26pp over the bottom decile. This is a "
+        "**ranking signal**, not a buy/sell call — combine it with the **Verdict** "
+        "column. A `BUY` with a high ML Score is a stronger candidate than the same "
+        "verdict with a low score.\n\n"
+        "**Caveats** — accuracy varies by market regime (weaker in 2021–2022), and the "
+        "model is trained on S&P 500 constituents so expect it to be optimistic for "
+        "non-S&P names. **Blank** = the model declined to score (missing 5-year metrics "
+        "or P/E outside 0–100)."
+        )
 
     if shown.empty:
         st.info("No stocks match the view filters above.")

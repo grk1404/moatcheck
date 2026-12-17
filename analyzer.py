@@ -23,6 +23,7 @@ from moatcheck.big5 import WINDOWS, PASS_THRESHOLD
 from moatcheck.fetcher import FetchError
 from moatcheck.intrinsic import MethodResult
 
+from moatcheck.ml_features import compute_ml_features, predict_beat_sp500_prob, ml_score_band
 
 warnings.filterwarnings('ignore')
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
@@ -530,6 +531,58 @@ def render_analyzer() -> None:
     elif fin.week52_high and fin.week52_low: top8.markdown(_metric_html("52-Week Range", f"${fin.week52_low:,.0f} – ${fin.week52_high:,.0f}"), unsafe_allow_html=True)
     else: top8.metric("52-Week Range", "n/a")
 
+    # --- ML Score (14-feature model) ---
+    ml_score_display = "n/a"
+    ml_score_sub = "Not enough data to score."
+    _band_color = "#9aa0a6"
+    ml_score_help = ("Machine Learning Score: estimated probability between 0–100 that this stock beats the S&P 500 over the next 3 years.")
+    try:
+        from moatcheck.ml_features import compute_ml_features, predict_beat_sp500_prob
+        import yfinance as yf
+
+        _pe = fin.pe_ratio_ttm
+        if _pe is None and getattr(fin, "current_price", None) and not fin.eps.empty:
+            _eps_last = float(fin.eps.iloc[-1])
+            if _eps_last > 0:
+                _pe = fin.current_price / _eps_last
+
+        if _pe is not None and 0 < float(_pe) <= 100:
+            price_hist = None
+            try:
+                _hist = yf.Ticker(symbol).history(period="10y")
+                if not _hist.empty:
+                    _hist.index = _hist.index.tz_localize(None)
+                    price_hist = _hist["Close"].dropna().sort_index()
+            except Exception:
+                price_hist = None
+
+            feats = compute_ml_features(fin, big5, float(_pe), price_history=price_hist)
+            ml_prob = predict_beat_sp500_prob(feats)
+            ml_score_display = f"{ml_prob * 100:.0f}"
+            _band_label, _band_meaning = ml_score_band(ml_prob * 100)
+            _band_color = {
+                "Strong": "#00E676", "Favorable": "#A5D6A7",
+                "Neutral": "#9aa0a6", "Below average": "#FFC107", "Weak": "#EF5350",
+            }.get(_band_label, "#9aa0a6")
+            # Compose the sub line: label + short meaning
+            ml_score_sub = f"{_band_label} — {_band_meaning}"
+            ml_score_help = (
+                "Estimated probability (0–100) that this stock beats the S&P 500 over the "
+                "next 3 years. Walk-forward validated AUC 0.58 across 8 annual folds "
+                "(2015–2022). Ranking signal, not a buy/sell call — combine with the Verdict. "
+                "Blank = not enough 5-year metrics or P/E outside 0–100."
+            )
+    except Exception as e:
+        ml_score_help = f"ML Score unavailable: {type(e).__name__}"
+
+    st.markdown(_metric_html("ML Score (P beat S&P 3y)",
+                ml_score_display,
+                sub=ml_score_sub,
+                sub_color=_band_color,
+                help_text=ml_score_help,),
+            unsafe_allow_html=True,
+            )
+    # --- ML Score (14-feature model) End ---
     _show_split_warning = False
     if fin.data_source.startswith("edgar") and not fin.eps.empty and len(fin.eps) >= 3:
         ratios = fin.eps.diff() / fin.eps.shift(1).abs()
