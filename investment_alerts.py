@@ -113,6 +113,11 @@ CONFIG = {
 
     "swing_thresholds": [0.15, 0.20],       # TQQQ swing levels (15% and 20%)
     "bargain_cooldown_hours": 168,  # 7 days per tier per ticker
+
+    "institutional_min_funds": 2,               # consensus threshold (at least N funds)
+    "institutional_top_n": 8,                   # max tickers per alert
+    "institutional_check_hours": 24,            # how often to poll EDGAR (quarterly filings, daily check)
+    "institutional_cooldown_hours": 24 * 30,    # ~30 days per (period, ticker) so it doesn't repeat
 }
 
 # Path to the My Investments cache that holds intrinsic values
@@ -891,15 +896,16 @@ def build_startup_report(df: pd.DataFrame, now_ct: datetime) -> tuple[str, list,
     lines.append("")
 
     sections = [
-        ("🚨 52-WEEK HIGHS (within 2%)", lambda: _entries_52w_highs(df)),
-        ("⚠️ 52-WEEK LOWS (within 2%)", lambda: _entries_52w_lows(df)),
-        ("🎯 BUYING OPPORTUNITIES (Bargain Buys)", lambda: _entries_bargain(df)),
-        ("🔄 BNF REVERSAL SETUPS", lambda: _entries_bnf(df)),
-        ("📈 TQQQ SWING LEVELS (reference only)", lambda: _entries_swing()),
+        ("🚨 52-WEEK HIGHS (within 2%)", lambda: _entries_52w_highs(df), False),
+        ("⚠️ 52-WEEK LOWS (within 2%)", lambda: _entries_52w_lows(df), False),
+        ("🎯 BUYING OPPORTUNITIES (Bargain Buys)", lambda: _entries_bargain(df), False),
+        ("🔄 BNF REVERSAL SETUPS", lambda: _entries_bnf(df), False),
+        ("📈 TQQQ SWING LEVELS (reference only)", lambda: _entries_swing(), True),
+        ("🏛️ 13F INSTITUTIONAL BUYS", lambda: _entries_institutional(), True),
     ]
-    for title, fn in sections:
+    for title, fn, allow_empty_df in sections:
         try:
-            if df.empty and title != sections[-1][0]:
+            if df.empty and not allow_empty_df:
                 lines += [f"━━ {title} ━━", "No positions file loaded.", ""]
                 continue
             entries = fn()
@@ -996,6 +1002,74 @@ def _run_with_watchdog(fn, timeout: int, label: str):
         os._exit(1)
     return box.get("result")
 
+def _fmt_usd_compact(v: float) -> str:
+    if v >= 1e9:
+        return f"${v/1e9:.2f}B"
+    if v >= 1e6:
+        return f"${v/1e6:.1f}M"
+    return f"${v:,.0f}"
+
+
+def check_institutional_consensus_buys() -> list[dict]:
+    """Return top consensus NEW 13F buys across FAMOUS_FUNDS."""
+    try:
+        from institutions import compute_consensus_buys
+    except Exception as e:
+        print(f"[alerts] Could not import institutions module: {e}")
+        return []
+
+    df, _raw_buys, errors = compute_consensus_buys(
+        min_funds=int(CONFIG["institutional_min_funds"]),
+        top_n=int(CONFIG["institutional_top_n"]),
+    )
+    if errors:
+        print(f"[alerts] 13F partial errors ({len(errors)}): {errors[0]}")
+    if df.empty:
+        return []
+
+    hits = []
+    for _, row in df.iterrows():
+        period = str(row.get("Periods") or "latest")
+        hits.append({
+            "period": period,
+            "ticker": str(row["Ticker"]),
+            "company": str(row.get("Company") or ""),
+            "funds_buying": int(row["Funds_Buying"]),
+            "total_value": float(row["Total_Value_Bought"]),
+            "funds_list": str(row.get("Funds_List") or ""),
+            "filing_dates": str(row.get("Filing_Dates") or ""),
+            "latest_filed_at": str(row.get("Latest_Filed_At") or ""),
+        })
+    return hits
+
+
+def _entries_institutional() -> list:
+    entries = []
+    for h in check_institutional_consensus_buys():
+        kind = f"13F:{h['period']}"
+        funds_short = h["funds_list"]
+        if len(funds_short) > 120:
+            funds_short = funds_short[:117] + "..."
+        filed_label = h["latest_filed_at"] or h["filing_dates"] or "date n/a"
+        line = (
+            f"{h['ticker']}: {h['funds_buying']} funds, "
+            f"{_fmt_usd_compact(h['total_value'])} | filed {filed_label} ({funds_short})"
+        )
+        entries.append((kind, h["ticker"], line))
+    return entries
+
+
+def _run_institutional_check(state: dict) -> int:
+    entries = _entries_institutional()
+    if not entries:
+        return 0
+    period_label = entries[0][0].removeprefix("13F:")
+    return _send_group(
+        f"🏛️ 13F INSTITUTIONAL BUYS ({period_label})",
+        entries,
+        state,
+        CONFIG["institutional_cooldown_hours"],
+    )
 
 def main() -> None:
     global _last_intraday
@@ -1041,6 +1115,18 @@ def main() -> None:
                 print(f"[alerts] heartbeat: alive, CT {now:%Y-%m-%d %H:%M}, {mkt}, "
                       f"last daily signal {st.get('_tqqq_signal_date', 'never')}")
                 last_beat = time.time()
+
+            last_13f_check = 0.0    
+            if time.time() - last_13f_check >= CONFIG["institutional_check_hours"] * 3600:
+                if wait_for_network(timeout=60):
+                    def _13f_job():
+                        st = load_state()
+                        sent = _run_institutional_check(st)
+                        save_state(st)
+                        return sent
+                    _run_with_watchdog(_13f_job, 300, "13F consensus")
+                last_13f_check = time.time()
+
         except Exception as e:
             print(f"[alerts] Tick failed: {type(e).__name__}: {e}")
         time.sleep(CONFIG["tick_seconds"])
