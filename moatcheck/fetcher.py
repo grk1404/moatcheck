@@ -11,9 +11,38 @@ import numpy as np
 import pandas as pd
 import requests
 from data_provider import get_ticker
+from log_setup import debug_log
 
 T = TypeVar("T")
 
+def _is_auth_or_throttle(exc: BaseException) -> bool:
+    msg = f"{type(exc).__name__} {exc}".lower()
+    if isinstance(exc, requests.exceptions.HTTPError):
+        resp = getattr(exc, "response", None)
+        if resp is not None and resp.status_code in (401, 403, 429):
+            return True
+    return (
+        "401" in msg or "unauthorized" in msg or "403" in msg or "429" in msg
+        or "too many" in msg or "ratelimit" in msg or "rate limit" in msg
+        or isinstance(exc, (TimeoutError, ConnectionError))
+    )
+
+def _info_with_retry(yft, ticker: str, attempts: int = 3) -> dict:
+    """Fetch yft.info, resetting yfinance singleton auth state on 401/403/429."""
+    from data_provider import reset_yfinance_auth_state
+    for i in range(attempts):
+        try:
+            return yft.info or {}
+        except Exception as e:
+            if _is_auth_or_throttle(e) and i < attempts - 1:
+                debug_log.warning("INFO_RETRY ticker=%s attempt=%d/%d err=%r",
+                    ticker, i + 1, attempts, e,)
+                reset_yfinance_auth_state()
+                time.sleep(1 + i)
+                yft = get_ticker(ticker)   # no custom session
+                continue
+            raise
+    return {}
 
 # ---------------------------------------------------------------------------
 # Exceptions
@@ -63,6 +92,10 @@ _YF_LIMITER = _RateLimiter(per_second=4.0)
 def set_yf_rate(per_second: float) -> None:
     """Adjust global Yahoo request pace (e.g., lower during large screener runs)."""
     _YF_LIMITER.set_rate(per_second)
+    try:
+        debug_log.info("YF_RATE_SET per_second=%.3f interval=%.2fs", per_second, _YF_LIMITER._interval)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -114,10 +147,30 @@ def _yf_call(fn: Callable[[], T], retries: int = 3, base_delay: float = 0.8) -> 
         except Exception as exc:
             last_exc = exc
             msg = str(exc).lower()
-            is_transient = any(tok in msg for tok in _TRANSIENT_TOKENS)
+            is_429 = ("429" in msg or "too many" in msg or "rate limit" in msg or "ratelimit" in msg)
+            is_transient = is_429 or any(tok in msg for tok in _TRANSIENT_TOKENS)
+
             if attempt == retries - 1 or not is_transient:
+                debug_log.warning("YF_CALL_GIVEUP attempt=%d/%d is_429=%s err=%r", attempt + 1, retries, is_429, exc,)
                 raise
-            sleep_s = min(15.0, base_delay * (2 ** attempt) + random.uniform(0.1, 0.5))
+
+            # Base exponential backoff with jitter
+            base_sleep = min(15.0, base_delay * (2 ** attempt) + random.uniform(0.1, 0.5))
+
+            if is_429:
+                # Longer, attempt-scaled backoff for rate limits: 5s, 10s, ...
+                backoff = 5.0 * (attempt + 1)
+                # If a global limiter interval exists, never sleep less than it
+                try:
+                    limiter_interval = float(getattr(_YF_LIMITER, "_interval", 0.0) or 0.0)
+                except Exception:
+                    limiter_interval = 0.0
+                sleep_s = min(30.0, max(backoff, limiter_interval))
+            else:
+                sleep_s = base_sleep
+
+            debug_log.warning("YF_CALL_RETRY attempt=%d/%d is_429=%s sleep=%.2fs interval=%.2fs err=%r",attempt + 1, retries, is_429, sleep_s,
+                float(getattr(_YF_LIMITER, "_interval", 0.0) or 0.0),exc,)
             time.sleep(sleep_s)
     assert last_exc is not None
     raise last_exc
@@ -366,6 +419,26 @@ def _fast_info_get(fi: Any, *keys: str) -> Any:
             return v
     return None
 
+def _dbg_fmt_series(s) -> str:
+    """Short summary of a pandas Series for debug logging (len, year span, last value)."""
+    try:
+        if s is None or getattr(s, "empty", True):
+            return "empty"
+        n = len(s)
+        try:
+            y0 = int(s.index.min())
+            y1 = int(s.index.max())
+        except Exception:
+            y0 = y1 = None
+        try:
+            last = float(s.iloc[-1])
+            last_s = f"{last:.4g}"
+        except Exception:
+            last_s = "nan"
+        span = f"{y0}..{y1}" if y0 is not None and y1 is not None else "?"
+        return f"n={n} {span} last={last_s}"
+    except Exception:
+        return "err"
 
 # ---------------------------------------------------------------------------
 # Main entry point
@@ -382,11 +455,14 @@ def fetch(ticker: str) -> Financials:
         Yahoo was rate limited / timed out / returned transiently empty
         across all retries. Safe to retry the whole fetch.
     """
+    original = ticker.strip().upper()
+    symbol, exchange = _normalize_ticker(original)
+
+    debug_log.info("FETCH_START ticker=%s symbol=%s exchange=%s", original, symbol, exchange,)
+
     if not ticker or not ticker.strip():
         raise FetchError("Please enter a ticker symbol.")
 
-    original = ticker.strip().upper()
-    symbol, exchange = _normalize_ticker(original)
 
     candidates: list[tuple[str, str]] = [(symbol, exchange)]
     if "." not in original:
@@ -406,7 +482,7 @@ def fetch(ticker: str) -> Financials:
 
     for cand_symbol, cand_exchange in candidates:
         try:
-            cand_yft = get_ticker(cand_symbol, session=_SESSION)
+            cand_yft = get_ticker(cand_symbol)
             cand_income = _fetch_stmt_with_empty_retry(lambda: cand_yft.income_stmt)
             cand_balance = _fetch_stmt_with_empty_retry(lambda: cand_yft.balance_sheet)
             cand_cash = _fetch_stmt_with_empty_retry(lambda: cand_yft.cashflow)
@@ -414,7 +490,7 @@ def fetch(ticker: str) -> Financials:
             last_error = e
             transient_seen = True
             continue
-
+        debug_log.info("FETCH_STMT ticker=%s cand=%s income=%s balance=%s cash=%s", original, cand_symbol, _dbg_fmt_series(cand_income),_dbg_fmt_series(cand_balance), _dbg_fmt_series(cand_cash),)
         has_income = cand_income is not None and not cand_income.empty
         has_balance = cand_balance is not None and not cand_balance.empty
 
@@ -429,8 +505,10 @@ def fetch(ticker: str) -> Financials:
                 balance_only_seen = True
             break
 
+    debug_log.info("FETCH_STMT_DONE ticker=%s yft_found=%s transient_seen=%s last_error=%r", original, yft is not None, transient_seen, last_error,)
     if yft is None:
         detail = f" ({last_error})" if last_error else ""
+        debug_log.warning("FETCH_NO_STMT ticker=%s transient_seen=%s last_error=%r",original, transient_seen, last_error,)
         if transient_seen:
             raise TransientFetchError(
                 f"Yahoo Finance unavailable or rate-limited for {original} after retries.{detail}"
@@ -481,6 +559,12 @@ def fetch(ticker: str) -> Financials:
     else:
         tax_rate = pd.Series(dtype=float)
 
+    debug_log.info("FETCH_EXTRACT ticker=%s rev=%s ni=%s eps=%s eq=%s ocf=%s capex=%s fcf=%s tax=%s",
+        symbol, _dbg_fmt_series(revenue), _dbg_fmt_series(net_income),
+        _dbg_fmt_series(eps), _dbg_fmt_series(equity),
+        _dbg_fmt_series(ocf), _dbg_fmt_series(capex),
+        _dbg_fmt_series(fcf), _dbg_fmt_series(tax_rate),)
+    
     if revenue.empty and net_income.empty and equity.empty:
         if transient_seen:
             raise TransientFetchError(
@@ -498,18 +582,6 @@ def fetch(ticker: str) -> Financials:
     market_cap: float | None = None
     company_name = ""
     fast_info_cache: Any = None
-
-    try:
-        fast_info_cache = _yf_call(lambda: yft.fast_info)
-        current_price = _safe_float(
-            _fast_info_get(fast_info_cache, "last_price", "lastPrice")
-        )
-        market_cap = _safe_float(
-            _fast_info_get(fast_info_cache, "market_cap", "marketCap")
-        )
-    except Exception:
-        pass
-
     pe_ratio_ttm = None
     headline_eps_ttm = None
     analyst_5yr_growth = None
@@ -536,7 +608,12 @@ def fetch(ticker: str) -> Financials:
     info_fetch_failed = False
 
     try:
-        info = _yf_call(lambda: yft.info) or {}
+        info = _info_with_retry(yft, symbol)
+        debug_log.info("FETCH_INFO_OK ticker=%s keys=%d price=%r pe=%r sector=%r exchange=%r",
+            symbol, len(info or {}),
+            _safe_float(info.get("currentPrice") or info.get("regularMarketPrice")),
+            _safe_float(info.get("trailingPE")),
+            info.get("sector"), info.get("exchange"),)
         company_name = info.get("longName") or info.get("shortName") or symbol
         info_exchange = info.get("exchange", "") or info.get("fullExchangeName", "")
         if info_exchange:
@@ -550,12 +627,20 @@ def fetch(ticker: str) -> Financials:
         company_industry = info.get("industry") or ""
         company_country = info.get("country") or ""
 
-        if current_price is None:
-            current_price = _safe_float(
-                info.get("currentPrice") or info.get("regularMarketPrice")
-            )
-        if market_cap is None:
-            market_cap = _safe_float(info.get("marketCap"))
+        # Optional fast_info fallback only if info did not provide price/cap
+        if current_price is None or market_cap is None:
+            try:
+                fast_info_cache = _yf_call(lambda: yft.fast_info)
+                if current_price is None:
+                    current_price = _safe_float(
+                        _fast_info_get(fast_info_cache, "last_price", "lastPrice")
+                    )
+                if market_cap is None:
+                    market_cap = _safe_float(
+                        _fast_info_get(fast_info_cache, "market_cap", "marketCap")
+                    )
+            except Exception:
+                pass
 
         pe_ratio_ttm = _safe_float(info.get("trailingPE"))
         headline_eps_ttm = _safe_float(info.get("trailingEps"))
@@ -595,7 +680,10 @@ def fetch(ticker: str) -> Financials:
         analyst_target_mean = _safe_float(info.get("targetMeanPrice"))
         analyst_target_high = _safe_float(info.get("targetHighPrice"))
         analyst_target_low = _safe_float(info.get("targetLowPrice"))
-    except Exception:
+    except Exception as e:
+        debug_log.warning("FETCH_INFO_ERR ticker=%s auth_or_throttle=%s err=%r",symbol, _is_auth_or_throttle(e), e,)
+        if _is_auth_or_throttle(e):
+            raise
         info_fetch_failed = True
         if not company_name:
             company_name = symbol
@@ -616,7 +704,7 @@ def fetch(ticker: str) -> Financials:
             if fin_ccy == "USD" or quote_ccy == "USD":
                 other = quote_ccy if fin_ccy == "USD" else fin_ccy
                 hist = _yf_call(
-                    lambda: get_ticker(f"{other}=X", session=_SESSION).history(period="5d")
+                    lambda: get_ticker(f"{other}=X").history(period="5d")
                 )
                 if hist is not None and not hist.empty:
                     rate_other_per_usd = float(hist["Close"].iloc[-1])
@@ -630,10 +718,10 @@ def fetch(ticker: str) -> Financials:
                     )
             else:
                 fx1 = _yf_call(
-                    lambda: get_ticker(f"{fin_ccy}=X", session=_SESSION).history(period="5d")
+                    lambda: get_ticker(f"{fin_ccy}=X").history(period="5d")
                 )
                 fx2 = _yf_call(
-                    lambda: get_ticker(f"{quote_ccy}=X", session=_SESSION).history(period="5d")
+                    lambda: get_ticker(f"{quote_ccy}=X").history(period="5d")
                 )
                 if fx1 is not None and not fx1.empty and fx2 is not None and not fx2.empty:
                     fin_per_usd = float(fx1["Close"].iloc[-1])
@@ -708,7 +796,16 @@ def fetch(ticker: str) -> Financials:
             "Income statement unavailable; Big 5 revenue/EPS metrics may be incomplete."
         )
     data_source_note = " ".join(notes)
-
+    debug_log.info(
+        "FETCH_DONE ticker=%s price=%r mcap=%r pe=%r eps_ttm=%r shares=%r "
+        "rev=%s ni=%s eps=%s eq=%s ocf=%s fcf=%s "
+        "source=%s info_failed=%s",
+        symbol, current_price, market_cap, pe_ratio_ttm, headline_eps_ttm,
+        shares_outstanding,
+        _dbg_fmt_series(revenue), _dbg_fmt_series(net_income),
+        _dbg_fmt_series(eps), _dbg_fmt_series(equity),
+        _dbg_fmt_series(ocf), _dbg_fmt_series(fcf),
+        "yfinance", info_fetch_failed,)
     return Financials(
         ticker=symbol,
         revenue=revenue,

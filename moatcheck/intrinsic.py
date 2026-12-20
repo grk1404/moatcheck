@@ -57,17 +57,8 @@ def dcf_two_stage(
     high_growth_years: int = 5,
     fade_years: int = 5,
     mos: float = 0.5,
+    allow_high_growth: bool = False,
 ) -> MethodResult | None:
-    """Two-stage DCF on free cash flow.
-
-    Model:
-      Years 1..N:            FCF grows at `growth_rate` (clamped to MIN_GROWTH_RATE..MAX_GROWTH_RATE).
-      Years N+1..N+fade:     Growth linearly fades from `g_high` to `terminal_growth`.
-      Year N+fade+1..inf:    Gordon growth model at `terminal_growth`.
-      Discount everything back at `discount_rate`.
-
-    Returns None if FCF is non-positive or shares_out is missing/non-positive.
-    """
     if fcf_ttm is None or fcf_ttm <= 0:
         return None
     if shares_out is None or shares_out <= 0:
@@ -75,9 +66,12 @@ def dcf_two_stage(
     if growth_rate is None:
         return None
 
-    low_cap = min(MIN_GROWTH_RATE, MAX_GROWTH_RATE)
-    high_cap = max(MIN_GROWTH_RATE, MAX_GROWTH_RATE)
-    g_high = min(max(growth_rate, low_cap), high_cap)
+    if allow_high_growth:
+        g_high = max(growth_rate, MIN_GROWTH_RATE)
+    else:
+        low_cap = min(MIN_GROWTH_RATE, MAX_GROWTH_RATE)
+        high_cap = max(MIN_GROWTH_RATE, MAX_GROWTH_RATE)
+        g_high = min(max(growth_rate, low_cap), high_cap)
 
     r = max(discount_rate, 0.01)
     tg = min(max(terminal_growth, 0.01), r - 0.005)
@@ -89,7 +83,6 @@ def dcf_two_stage(
         fcf = fcf * (1 + g_high)
         cashflows.append(fcf)
 
-    # Linear fade from g_high toward terminal_growth over `fade_years`.
     if fade_years > 0:
         step = (g_high - tg) / (fade_years + 1)
         for i in range(1, fade_years + 1):
@@ -108,10 +101,11 @@ def dcf_two_stage(
     equity_value = pv_operating + pv_terminal
     fair = equity_value / shares_out
 
-    fcf_per_share = fcf_ttm / shares_out
-    max_reasonable = fcf_per_share * MAX_FCF_MULTIPLE
-    if fair > max_reasonable:
-        fair = max_reasonable
+    if not allow_high_growth:
+        fcf_per_share = fcf_ttm / shares_out
+        max_reasonable = fcf_per_share * MAX_FCF_MULTIPLE
+        if fair > max_reasonable:
+            fair = max_reasonable
 
     mos_price = fair * (1 - mos)
     verdict, upside = _verdict(current_price, fair, mos_price)
@@ -131,6 +125,7 @@ def dcf_two_stage(
             "terminal_growth": tg,
             "discount_rate": r,
             "margin_of_safety": mos,
+            "allow_high_growth": allow_high_growth,
         },
     )
 
@@ -141,32 +136,24 @@ def peter_lynch_fair(
     dividend_yield: float | None,
     current_price: float | None,
     mos: float = 0.25,
+    allow_high_growth: bool = False,
 ) -> MethodResult | None:
-    """Peter Lynch's Fair PE heuristic.
-
-    From *One Up on Wall Street*: a fairly-priced company should trade at a
-    P/E equal to its earnings growth rate (in whole-number percent), plus
-    a bonus for dividend yield. Fair PE = growth% + div_yield%.
-
-    Fair value = current_eps * fair_PE. Lynch used a smaller ~25% MOS
-    (unlike Town's 50%), reflecting that he was buying at fair, not deep-discount.
-    """
     if current_eps is None or current_eps <= 0:
         return None
     if growth_rate is None or growth_rate <= 0:
         return None
 
-    # --- FIX: Cap growth at 30% ---
-    growth_capped = min(growth_rate, MAX_GROWTH_RATE)
-    
+    growth_capped = growth_rate if allow_high_growth else min(growth_rate, MAX_GROWTH_RATE)
+
     growth_pct = growth_capped * 100
     div_pct = (dividend_yield or 0) * 100
     fair_pe = growth_pct + div_pct
-    # Cap fair PE at MAX_PE_MULTIPLE — Lynch himself was skeptical of anything above 20-25.
-    fair_pe = min(fair_pe, MAX_PE_MULTIPLE)
-    
+
+    if not allow_high_growth:
+        fair_pe = min(fair_pe, MAX_PE_MULTIPLE)
+
     if fair_pe < MIN_FUTURE_PE:
-        fair_pe = MIN_FUTURE_PE  # Minimum PE of MIN_FUTURE_PE
+        fair_pe = MIN_FUTURE_PE
 
     fair = current_eps * fair_pe
     mos_price = fair * (1 - mos)
@@ -184,9 +171,103 @@ def peter_lynch_fair(
             "dividend_yield": dividend_yield or 0,
             "fair_pe_used": fair_pe,
             "margin_of_safety": mos,
+            "allow_high_growth": allow_high_growth,
         },
     )
 
+
+def graham_formula(
+    current_eps: float | None,
+    growth_rate: float | None,
+    current_price: float | None,
+    aaa_bond_yield: float = 0.045,
+    mos: float = 0.25,
+    allow_high_growth: bool = False,
+) -> MethodResult | None:
+    if current_eps is None or current_eps <= 0:
+        return None
+    if growth_rate is None or growth_rate < 0:
+        return None
+    if aaa_bond_yield is None or aaa_bond_yield <= 0:
+        return None
+
+    growth_capped = growth_rate if allow_high_growth else min(growth_rate, MAX_GROWTH_RATE)
+
+    growth_pct = growth_capped * 100
+    y_pct = aaa_bond_yield * 100
+    fair = current_eps * (8.5 + 2 * growth_pct) * 4.4 / y_pct
+    if fair <= 0:
+        return None
+
+    if not allow_high_growth:
+        max_fair = current_eps * MAX_PE_MULTIPLE
+        if fair > max_fair:
+            fair = max_fair
+
+    mos_price = fair * (1 - mos)
+    verdict, upside = _verdict(current_price, fair, mos_price)
+
+    return MethodResult(
+        name="Graham Formula",
+        fair_value=fair,
+        mos_price=mos_price,
+        upside_pct=upside,
+        verdict=verdict,
+        assumptions={
+            "current_eps": current_eps,
+            "growth_rate": growth_capped,
+            "aaa_bond_yield": aaa_bond_yield,
+            "formula": "EPS * (8.5 + 2g) * 4.4 / Y",
+            "margin_of_safety": mos,
+            "allow_high_growth": allow_high_growth,
+        },
+    )
+
+
+def peg_fair_value(
+    current_eps: float | None,
+    growth_rate: float | None,
+    current_price: float | None,
+    mos: float = 0.25,
+    allow_high_growth: bool = False,
+) -> MethodResult | None:
+    if current_eps is None or current_eps <= 0:
+        return None
+    if growth_rate is None or growth_rate <= 0:
+        return None
+
+    growth_capped = growth_rate if allow_high_growth else min(growth_rate, MAX_GROWTH_RATE)
+
+    fair_pe = growth_capped * 100
+    if not allow_high_growth:
+        fair_pe = min(fair_pe, MAX_PE_MULTIPLE)
+    if fair_pe < MIN_FUTURE_PE:
+        fair_pe = MIN_FUTURE_PE
+
+    fair = current_eps * fair_pe
+    mos_price = fair * (1 - mos)
+    verdict, upside = _verdict(current_price, fair, mos_price)
+
+    peg_current = None
+    if current_price and current_price > 0:
+        pe_now = current_price / current_eps
+        peg_current = pe_now / (growth_capped * 100) if growth_capped > 0 else None
+
+    return MethodResult(
+        name="PEG (fair @ PEG=1)",
+        fair_value=fair,
+        mos_price=mos_price,
+        upside_pct=upside,
+        verdict=verdict,
+        assumptions={
+            "current_eps": current_eps,
+            "growth_rate": growth_capped,
+            "fair_pe_used": fair_pe,
+            "peg_ratio_now": peg_current,
+            "margin_of_safety": mos,
+            "allow_high_growth": allow_high_growth,
+        },
+    )
 
 def graham_number(
     current_eps: float | None,
@@ -232,6 +313,7 @@ def graham_formula(
     current_price: float | None,
     aaa_bond_yield: float = 0.045,
     mos: float = 0.25,
+    allow_high_growth: bool = False,
 ) -> MethodResult | None:
     """Graham's revised (1974) intrinsic-value formula.
 
@@ -244,7 +326,7 @@ def graham_formula(
     if aaa_bond_yield is None or aaa_bond_yield <= 0:
         return None
 
-    growth_capped = min(growth_rate, MAX_GROWTH_RATE)
+    growth_capped = growth_rate if allow_high_growth else min(growth_rate, MAX_GROWTH_RATE)
 
     growth_pct = growth_capped * 100
     y_pct = aaa_bond_yield * 100
@@ -280,6 +362,7 @@ def peg_fair_value(
     growth_rate: float | None,
     current_price: float | None,
     mos: float = 0.25,
+    allow_high_growth: bool = False,
 ) -> MethodResult | None:
     """PEG=1 anchor. Fair PE equals the growth rate (whole-number percent).
 
@@ -293,7 +376,7 @@ def peg_fair_value(
         return None
 
     # --- FIX: Cap growth at 30% ---
-    growth_capped = min(growth_rate, MAX_GROWTH_RATE)
+    growth_capped = growth_rate if allow_high_growth else min(growth_rate, MAX_GROWTH_RATE)
 
     fair_pe = growth_capped * 100
     fair_pe = min(fair_pe, MAX_PE_MULTIPLE)  # cap same as Lynch — extrapolation guardrail
@@ -331,12 +414,13 @@ def buffett_dcf(
     discount_rate: float = 0.10,
     terminal_growth: float = 0.025,
     mos: float = 0.25,
+    allow_high_growth: bool = False,
 ):
-    """Warren Buffett style Owner Earnings DCF."""
     if not fcf_ttm or fcf_ttm <= 0 or not shares_outstanding or shares_outstanding <= 0:
         return None
 
-    g = min(max(growth_rate or 0.0, 0.0), MAX_GROWTH_RATE)
+    raw_g = growth_rate or 0.0
+    g = max(raw_g, 0.0) if allow_high_growth else min(max(raw_g, 0.0), MAX_GROWTH_RATE)
     r = max(discount_rate, 0.01)
     tg = min(max(terminal_growth, 0.0), r - 0.005)
 
@@ -374,5 +458,6 @@ def buffett_dcf(
             "growth_rate": g,
             "discount_rate": r,
             "terminal_growth": tg,
+            "allow_high_growth": allow_high_growth,
         },
     )

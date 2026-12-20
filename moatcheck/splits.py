@@ -12,7 +12,7 @@ import json
 import os
 import re
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -141,7 +141,7 @@ def _last_split_date(ticker: str):
         ts = info.get("lastSplitDate")
         if ts in (None, "", 0):
             return None, True
-        return datetime.utcfromtimestamp(int(ts)).date(), True
+        return datetime.fromtimestamp(int(ts), tz=timezone.utc).date(), True
     except Exception:
         return None, False
 

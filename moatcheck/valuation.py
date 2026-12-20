@@ -307,6 +307,7 @@ def calculate_median_valuation(
     aaa_bond_yield: float = 0.045,
     discount_rate: float = 0.15,
     mos: float = 0.5,
+    is_custom_growth: bool = False,
     **kwargs,
 ) -> dict:
     """Calculates the standard valuation methods and returns the median. 
@@ -314,14 +315,20 @@ def calculate_median_valuation(
     vals = []
     details = {}
 
+    # For non-custom runs, keep DCF growth within the 40% ceiling;
+    # for explicit Custom overrides, preserve the requested rate.
+    dcf_growth = growth_rate
+    if dcf_growth is not None and not is_custom_growth:
+        dcf_growth = min(dcf_growth, MAX_ANALYST_GROWTH_FORWARD)
+    
     if growth_rate:
         # 1. DCF (Always run if we have FCF)
         if fcf_ttm is not None and fcf_ttm > 0 and shares_outstanding:
             dcf = dcf_two_stage(
                 fcf_ttm=fcf_ttm, shares_out=shares_outstanding, current_price=current_price,
                 growth_rate=growth_rate, discount_rate=discount_rate, terminal_growth=terminal_growth,
-                mos=mos,
-            )
+                mos=mos, allow_high_growth=is_custom_growth,)
+            
             if dcf and dcf.fair_value:
                 vals.append(("DCF", dcf.fair_value))
                 details["DCF"] = dcf
@@ -330,8 +337,8 @@ def calculate_median_valuation(
         b_dcf = buffett_dcf(
             fcf_ttm=fcf_ttm, shares_outstanding=shares_outstanding,
             current_price=current_price, growth_rate=growth_rate,
-            discount_rate=discount_rate, terminal_growth=terminal_growth, mos=mos,
-        )
+            discount_rate=discount_rate, terminal_growth=terminal_growth, mos=mos, allow_high_growth=is_custom_growth,)
+        
         if b_dcf and b_dcf.fair_value:
             vals.append(("Buffett DCF", b_dcf.fair_value))
             details["Buffett DCF"] = b_dcf
@@ -341,8 +348,8 @@ def calculate_median_valuation(
             # Peter Lynch
             lynch = peter_lynch_fair(
                 current_eps=current_eps, growth_rate=growth_rate,
-                dividend_yield=dividend_yield, current_price=current_price, mos=mos,
-            )
+                dividend_yield=dividend_yield, current_price=current_price, mos=mos, allow_high_growth=is_custom_growth,)
+            
             if lynch and lynch.fair_value:
                 vals.append(("Lynch", lynch.fair_value))
                 details["Lynch"] = lynch
@@ -350,8 +357,8 @@ def calculate_median_valuation(
             # Graham Formula
             gf = graham_formula(
                 current_eps=current_eps, growth_rate=growth_rate,
-                current_price=current_price, aaa_bond_yield=aaa_bond_yield, mos=mos,
-            )
+                current_price=current_price, aaa_bond_yield=aaa_bond_yield, mos=mos, allow_high_growth=is_custom_growth,)
+            
             if gf and gf.fair_value:
                 vals.append(("Graham F", gf.fair_value))
                 details["Graham F"] = gf
@@ -359,7 +366,7 @@ def calculate_median_valuation(
             # PEG
             peg = peg_fair_value(
                 current_eps=current_eps, growth_rate=growth_rate,
-                current_price=current_price, mos=mos,
+                current_price=current_price, mos=mos, allow_high_growth=is_custom_growth,
             )
             if peg and peg.fair_value:
                 vals.append(("PEG", peg.fair_value))
@@ -387,14 +394,15 @@ def calculate_eps_growth_valuation(
     current_eps: float | None, fcf_ttm: float | None, shares_outstanding: float | None,
     book_value_per_share: float | None, dividend_yield: float | None, current_price: float | None,
     growth_rate: float | None, historical_pe: float | None = None,
-    discount_rate: float = 0.15, mos: float = 0.5, **kwargs
+    discount_rate: float = 0.15, mos: float = 0.5, is_custom_growth: bool = False, **kwargs
 ) -> dict:
     """The 'EPS Growth Rate' strategy (formerly 'Model')."""
+    
     if not current_eps or current_eps <= 0 or not growth_rate:
         return {"intrinsic_value": None, "method": "No EPS/Growth", "details": {}, "mos_price": None}
 
     # Check if this is a custom growth input
-    is_custom = kwargs.get("is_custom_growth", False)
+    is_custom = bool(is_custom_growth or kwargs.get("is_custom_growth", False))
 
     val = value_price(
         current_eps=current_eps,
@@ -419,13 +427,13 @@ def calculate_intrinsic_value(
     current_eps: float | None, fcf_ttm: float | None, shares_outstanding: float | None,
     book_value_per_share: float | None, dividend_yield: float | None, current_price: float | None,
     growth_rate: float | None, valuation_method: str = "model", discount_rate: float = 0.15,
-    mos: float = 0.5, big5_values: dict | None = None, **kwargs
+    mos: float = 0.5, big5_values: dict | None = None, is_custom_growth: bool = False, **kwargs
 ) -> dict:
     """Central entry point for intrinsic valuation."""
     
     final_growth = growth_rate
     growth_source = "Direct (EPS/Analyst)"
-    
+
     # 1. Fallback Chain
     if final_growth is None:
         final_growth, growth_source = run_fallback_chain(big5_values)
@@ -435,14 +443,20 @@ def calculate_intrinsic_value(
     if growth_source.endswith("Fallback"):
         print(f"🔄 FALLBACK TRIGGERED: {growth_source} used. Rate: {final_growth * 100:.1f}%")
 
+    # Normalize tuple if a caller passed one
+    if isinstance(final_growth, tuple):
+        final_growth = final_growth[0] if final_growth else None
+
+    # 1b. Cap non-custom growth at 40% BEFORE Runway Check / routing
+    if final_growth is not None and not is_custom_growth:
+        final_growth = min(final_growth, MAX_ANALYST_GROWTH_FORWARD)
+
     # 2. Runway Check (Guardrail 3)
     # Only bypass the Rule #1 EPS compounding model if current EPS is negative/missing
     # or the selected growth rate itself is non-positive.
     has_negative_eps = current_eps is None or current_eps <= 0
-    if isinstance(final_growth, tuple):
-        final_growth = final_growth[0] if final_growth else None
     has_non_positive_growth = final_growth is None or final_growth <= 0
-
+    
     if valuation_method == "model" and (has_negative_eps or has_non_positive_growth):
         valuation_method = "median"
         if has_negative_eps:
@@ -458,8 +472,7 @@ def calculate_intrinsic_value(
             current_eps=current_eps, fcf_ttm=fcf_ttm, shares_outstanding=shares_outstanding,
             book_value_per_share=book_value_per_share, dividend_yield=dividend_yield,
             current_price=current_price, growth_rate=final_growth,
-            discount_rate=discount_rate, mos=mos, **kwargs
-        )
+            discount_rate=discount_rate, mos=mos, is_custom_growth=is_custom_growth, **kwargs)
         if not isinstance(res, dict) or res.get("intrinsic_value") is None:
             print(f"[NOMODEL-RES] branch={valuation_method!r}, res={res!r}", file=sys.stdout, flush=True)
     elif valuation_method == "model":
@@ -467,9 +480,7 @@ def calculate_intrinsic_value(
             current_eps=current_eps, fcf_ttm=fcf_ttm, shares_outstanding=shares_outstanding,
             book_value_per_share=book_value_per_share, dividend_yield=dividend_yield,
             current_price=current_price, growth_rate=final_growth,
-            discount_rate=discount_rate, mos=mos,            
-            **kwargs
-        )
+            discount_rate=discount_rate, mos=mos, is_custom_growth=is_custom_growth, **kwargs)
         if not isinstance(res, dict) or res.get("intrinsic_value") is None:
             print(f"[NOMODEL-RES] branch={valuation_method!r}, res={res!r}", file=sys.stdout, flush=True)
     else:
@@ -520,6 +531,8 @@ class AnalysisResult:
     horizon_years: int = 10
     current_eps: float | None = None
     details: dict | None = None
+    fin: object | None = None
+    big5: object | None = None
 
 
 def _verdict_from_prices(current: float | None, mos: float | None, value: float | None) -> str:
@@ -547,6 +560,7 @@ def analyze_ticker_safe(
     light: bool = False,
     persist: bool = False,
     fin=None,
+    is_custom_growth: bool = False,
 ) -> AnalysisResult:
     """Single shared analysis entry point for Screener, Analyzer, and tests.
 
@@ -580,13 +594,16 @@ def analyze_ticker_safe(
         return AnalysisResult(ticker=tkr, verdict="Error",
                               error=f"{type(e).__name__}: {e}"[:300])
 
-    if fin is None or getattr(fin, "eps", None) is None or fin.eps.empty:
+    if fin is None:
         return AnalysisResult(
-            ticker=tkr, company=getattr(fin, "company_name", "") or tkr,
-            verdict="Error", error="no EPS history",
-            stock_price=getattr(fin, "current_price", None),
-            data_source=getattr(fin, "data_source", ""),
+            ticker=tkr,
+            company=tkr,
+            verdict="Error",
+            error="fetch returned None",
         )
+    _eps_series = getattr(fin, "eps", None)
+    _has_eps_history = _eps_series is not None and not _eps_series.empty
+    _eps_gap_note = "" if _has_eps_history else "no EPS history (fallback valuation)"
 
     # ---- 2. Big 5 ----
     try:
@@ -605,20 +622,25 @@ def analyze_ticker_safe(
     }
 
     # ---- 3. Growth ----
+    growth_source_hint = ""
     if growth_override is not None:
         growth_rate = float(growth_override)
+        growth_source_hint = "UI Override"
     else:
         try:
-            growth_rate, _ = get_model_growth(fin, _all_big5)
+            growth_rate, growth_source_hint = get_model_growth(fin, _all_big5)
         except Exception:
             growth_rate = None
 
     # ---- 4. Valuation via the router ----
     raw_eps = float(fin.eps.iloc[-1]) if not fin.eps.empty else None
+    _fcf_series = getattr(fin, "free_cash_flow", None)
+    _fcf_ttm = float(_fcf_series.iloc[-1]) if (_fcf_series is not None and not _fcf_series.empty) else None
+
     try:
         res = calculate_intrinsic_value(
             current_eps=raw_eps,
-            fcf_ttm=float(fin.free_cash_flow.iloc[-1]) if not fin.free_cash_flow.empty else None,
+            fcf_ttm=_fcf_ttm,
             shares_outstanding=fin.shares_outstanding,
             book_value_per_share=fin.book_value_per_share,
             dividend_yield=fin.dividend_yield,
@@ -629,6 +651,7 @@ def analyze_ticker_safe(
             mos=mos,
             valuation_method=valuation_method,
             big5_values=_all_big5,
+            is_custom_growth=is_custom_growth,
         )
     except Exception as e:
         return AnalysisResult(
@@ -639,16 +662,22 @@ def analyze_ticker_safe(
 
     value_price = res.get("intrinsic_value")
     mos_price = res.get("mos_price")
-    growth_source = res.get("growth_source", "")
+    growth_source = res.get("growth_source", "") or growth_source_hint
     method = res.get("method", "")
 
     # ---- 5. 25x guardrail (same rule both pages) ----
     error = ""
-    if value_price is not None and fin.current_price and fin.current_price > 0:
+    if value_price is not None and not math.isfinite(value_price):
+        value_price = None
+        mos_price = None
+        error = "Intrinsic value is non-finite (discarded)"
+    elif (value_price is not None and fin.current_price and fin.current_price > 0 and not is_custom_growth):
         if value_price / fin.current_price > 25:
             value_price = None
             mos_price = None
             error = "Intrinsic value > 25x the market price (discarded)"
+    elif value_price is None and _eps_gap_note:
+        error = _eps_gap_note
 
     # ---- 6. Verdict ----
     verdict = _verdict_from_prices(fin.current_price, mos_price, value_price)
@@ -687,4 +716,6 @@ def analyze_ticker_safe(
         horizon_years=10,
         current_eps=raw_eps,
         details=_details,
+        fin=fin,
+        big5=big5,
     )

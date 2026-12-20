@@ -11,6 +11,7 @@ from datetime import datetime
 import json
 import statistics
 from pathlib import Path
+from data_provider import get_live_prices
 
 from moatcheck.valuation import get_model_growth, calculate_intrinsic_value
 from golden_cross import CrossSignal, scan_crosses
@@ -984,34 +985,8 @@ def _position_cols(df: pd.DataFrame) -> dict:
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _fetch_live_closes(symbols: tuple) -> dict:
-    """{symbol: (latest_close, previous_close, date)} from Yahoo, cached for 5 minutes.
-
-    One batched download per 200 symbols (about 0.6 s for 8). Symbols Yahoo cannot price are
-    simply absent from the result.
-    """
-    import yfinance as yf
-    from data_provider import _shared_session
-
-    out: dict = {}
-    syms = list(symbols)
-    for i in range(0, len(syms), 200):
-        part = syms[i:i + 200]
-        try:
-            d = yf.download(part, period="10d", progress=False, threads=True,
-                            session=_shared_session, auto_adjust=False)
-            close = d["Close"] if isinstance(d.columns, pd.MultiIndex) else d[["Close"]].rename(columns={"Close": part[0]})
-        except Exception:
-            continue
-        for sym in part:
-            if sym not in close.columns:
-                continue
-            col = close[sym].dropna()
-            if len(col) < 2:
-                continue
-            last, prev = float(col.iloc[-1]), float(col.iloc[-2])
-            if last > 0 and prev > 0:
-                out[sym] = (last, prev, pd.Timestamp(col.index[-1]).strftime("%Y-%m-%d"))
-    return out
+    """{symbol: (latest_close, previous_close, date)} — delegates to data_provider.get_live_prices."""
+    return get_live_prices(symbols)
 
 
 def apply_live_prices(raw: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
@@ -1044,6 +1019,7 @@ def apply_live_prices(raw: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     px = _fetch_live_closes(syms)
     if not px:
         info["live_value"] = info["csv_value"]
+        info["error"] = "No live prices returned (yf.download empty and info fallback failed)"
         return df, info
 
     for idx, r in cand.iterrows():

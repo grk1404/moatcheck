@@ -13,10 +13,13 @@ from __future__ import annotations
 import threading
 from dataclasses import replace
 from datetime import datetime, timedelta
+from unicodedata import name
 
 from .edgar import EdgarError, EdgarTransientError, fetch_edgar
-from .fetcher import Financials, FetchError, fetch as yf_fetch
+from .fetcher import Financials, FetchError, fetch as yf_fetch, _is_auth_or_throttle
 import xml.etree.ElementTree as ET
+
+from log_setup import debug_log
 
 _ECB_CACHE: dict[str, tuple[float, datetime]] = {}
 
@@ -32,22 +35,33 @@ _TRANSIENT_HINTS = (
     "timeout", "timed out", "connection", "502", "503", "504",
 )
 
-def _ensure_price(fin: Financials, ticker: str) -> Financials:
-    """If `fin.current_price` is missing, fetch the last close from Yahoo history
-    and store it. This keeps the 25x valuation guardrail working uniformly across
-    all callers (Screener, Analyzer, etc.).
-    """
-    if getattr(fin, "current_price", None) and fin.current_price > 0:
+def _ensure_price(fin, ticker: str):
+    px = getattr(fin, "current_price", None)
+    if px is not None and px > 0:
         return fin
+
+    resolved_px = None
     try:
-        from data_provider import get_ticker
-        h = get_ticker(ticker).history(period="5d")
-        if h is not None and not h.empty:
-            px = float(h["Close"].iloc[-1])
-            if px > 0:
-                return replace(fin, current_price=px)
-    except Exception:
-        pass
+        from data_provider import get_live_prices
+        live = get_live_prices([ticker]).get(ticker.upper())
+        if live and live[0] > 0:
+            resolved_px = float(live[0])
+            debug_log.info("COMBINED_ENSURE_PRICE ticker=%s source=live_prices px=%s", ticker, resolved_px)
+    except Exception as e:
+         debug_log.warning("COMBINED_ENSURE_PRICE_ERR ticker=%s err=%r", ticker, e)
+
+    if resolved_px is None:
+        try:
+            from data_provider import get_live_prices
+            live = get_live_prices([ticker]).get(ticker.upper())
+            debug_log.info("COMBINED_SAVE LIVE_PRICE ticker=%s live=%s", ticker, live)
+            if live and live[0] > 0:
+                resolved_px = float(live[0])
+        except Exception:
+            resolved_px = None
+
+    if resolved_px is not None:
+        return replace(fin, current_price=resolved_px)
     return fin
 
 def _is_transient_yahoo_exc(exc: BaseException) -> bool:
@@ -158,15 +172,34 @@ def _info_snapshot(ticker: str) -> "Financials | None":
     try:
         with _YAHOO_SLOTS:
             info = get_ticker(ticker).info or {}
+            if not info:
+                debug_log.warning("COMBINED_INFO_EMPTY ticker=%s (Yahoo returned empty .info)", ticker)
+            else:
+                debug_log.info("COMBINED_INFO ticker=%s keys=%d price=%s", ticker, len(info), info.get("currentPrice"))
     except Exception as e:
         # Throttled or temporarily unreachable is NOT "no data": surface it as transient so the
         # row is retried later and never cached as a success with a missing price and sector.
         name, msg = type(e).__name__, str(e).lower()
-        if "ratelimit" in name.lower() or "too many" in msg or "429" in msg or isinstance(e, (TimeoutError, ConnectionError))                 or name in ("Timeout", "ConnectionError", "ReadTimeout", "ConnectTimeout"):
-            raise EdgarTransientError(f"Yahoo temporarily unavailable ({name})") from e
+        if ("401" in msg or "unauthorized" in msg or "ratelimit" in name.lower()
+                or "too many" in msg or "429" in msg
+                or isinstance(e, (TimeoutError, ConnectionError))
+                or name in ("Timeout", "ConnectionError", "ReadTimeout", "ConnectTimeout")):
+            # rotate the thread-local session to force a fresh crumb next time
+            try:
+                import requests
+                from data_provider import _thread_local
+                _thread_local.session = requests.Session()
+                _thread_local.session.headers.update({
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+                })
+            except Exception:
+                pass
+            raise EdgarTransientError(f"Yahoo auth/throttle ({name})") from e
         return None
+    
     if not info:
-        return None
+        raise EdgarTransientError(f"Yahoo returned empty .info for {ticker}") 
     empty = pd.Series(dtype=float)
     price = _num(info.get("currentPrice")) or _num(info.get("regularMarketPrice"))
     dy = _num(info.get("dividendYield"))
@@ -239,12 +272,17 @@ def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
             from data_provider import get_ticker
 
             yft = get_ticker(ticker)
+            debug_log.info("COMBINED_INFO ticker=%s yft=%s", ticker, yft)
             info = yft.info or {}
+            if not info:
+                debug_log.warning("COMBINED_WARN Yahoo returned empty .info for ticker=%s", ticker)
+                raise EdgarTransientError(f"Yahoo returned empty .info for {ticker}")
             fi = yft.fast_info
 
             _price = fi.get("last_price") or fi.get("lastPrice")
             if _price is None or (isinstance(_price, float) and np.isnan(_price)):
                 _price = info.get("currentPrice") or info.get("regularMarketPrice")
+                debug_log.info("COMBINED_INFO fetch() ticker=%s price=%s", ticker, _price)
             _cap = fi.get("market_cap") or fi.get("marketCap")
             _cap = float(_cap) if _cap is not None else None
 
@@ -283,16 +321,21 @@ def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
                 week52_low=_num(info.get("fiftyTwoWeekLow")),
                 **_analyst_fields(info),
             ), ticker)
-        except Exception:
-            snapshot = None  # truly no snapshot; EDGAR-only branch below
+        except Exception as e:
+             # Auth / throttle errors from yfinance should be transient, not silent no-data.            
+            if _is_auth_or_throttle(e):
+                raise EdgarTransientError(f"Yahoo auth/throttle during fetch for {ticker}: {e}") from e
+            raise
 
     # ---- EDGAR history ----
     edgar = None
     edgar_err: Exception | None = None
     try:
-        edgar = fetch_edgar(ticker, persist=persist)
+        edgar = fetch_edgar(ticker, persist=persist)        
     except EdgarError as e:
         edgar_err = e
+    
+    debug_log.info("COMBINED_EDGAR ticker=%s edgar_ok=%s err=%r", ticker, edgar is not None, edgar_err)
     # EdgarTransientError is intentionally not caught: SEC being down must not be reported
     # as "no filings" (that would send us to the 4-year Yahoo fallback and cache a wrong score).
 
@@ -321,6 +364,7 @@ def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
         try:
             from data_provider import get_ticker
             info = get_ticker(ticker).info or {}
+            debug_log.info("COMBINED_INFO ticker=%s info=%s", ticker, info)
             empty = pd.Series(dtype=float)
             return _ensure_price(Financials(
                 ticker=ticker.upper(),
@@ -456,6 +500,7 @@ def fetch(ticker: str, light: bool = False, persist: bool = True) -> Financials:
         try:
             from data_provider import get_ticker
             _info = get_ticker(ticker).info or {}
+            debug_log.info("COMBINED_INFO ticker=%s info=%s", ticker, _info)
         except Exception:
             _info = {}
 

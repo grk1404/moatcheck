@@ -11,11 +11,11 @@ import re
 
 import pandas as pd
 import streamlit as st
-from data_provider import get_ticker
+from data_provider import get_live_quote, get_ticker
 from datetime import datetime, timedelta
 
 from moatcheck import compute_big5, fetch
-from moatcheck.valuation import get_model_growth, calculate_intrinsic_value, analyze_ticker_safe
+from moatcheck.valuation import _verdict_from_prices, get_model_growth, calculate_intrinsic_value, analyze_ticker_safe
 from moatcheck.big5 import resolve_thresholds, big5_values_dict, METRIC_LABELS
 from moatcheck.edgar import EdgarTransientError
 from moatcheck.fetcher import FetchError
@@ -27,16 +27,19 @@ from moatcheck.tickerlist import (
 )
 
 from moatcheck.ml_features import compute_ml_features, predict_beat_sp500_prob
+from data_provider import get_live_prices
 
 import json
 import joblib
 from pathlib import Path
 
+from log_setup import debug_log
+
 SCREENER_CACHE = Path("data/screener_results.json")
 SCREENER_TTL = 7 * 24 * 3600      # a successful analysis stays valid for 7 days (prices are refreshed every run)
 ERROR_TTL = 3 * 24 * 3600         # a hard failure (no SEC filings / bad data) is re-tried after 3 days
 CACHE_VERSION = 4                 # bump when scoring/valuation logic changes; older rows are recomputed
-SAVE_EVERY = 100                  # write progress to disk every N finished tickers
+SAVE_EVERY = 50                   # write progress to disk every N finished tickers
 UNIVERSE_CACHE = Path("data/screener_universe_v2.csv")      # v2: includes NASDAQ + quote type
 _OLD_UNIVERSE_CACHE = Path("data/screener_universe_cache.csv")
 UNIVERSE_CACHE_TTL = timedelta(days=7)
@@ -75,7 +78,8 @@ EXCHANGE_DISPLAY = {
     "NSI": "NSE", "BSE": "BSE",
     "NMS": "NASDAQ", "NGM": "NASDAQ", "NCM": "NASDAQ", "NASDAQ": "NASDAQ",
     "NYQ": "NYSE", "NYSE": "NYSE", "PCX": "NYSE Arca", "ASE": "AMEX", "AMEX": "AMEX",
-    "BTS": "BATS", "BATS": "BATS", "OQB": "OTC", "OQX": "OTC", "PNK": "OTC",
+    "BTS": "BATS", "BATS": "BATS", "OQB": "OTC", "OQX": "OTC", "PNK": "OTC", "ICE": "ICE",
+    "PNK": "PNK",
 }
 
 _WARRANT_UNIT_ALLOWLIST = {
@@ -143,6 +147,7 @@ def _skip_non_operating(
 
 MIN_SCREENER_SCORE = 3.0   # Global floor: anything below this is dropped and never cached
 MIN_MARKET_CAP = 500_000_000 # $500M: Drops micro-caps, OTC shells, and pump-and-dumps
+MIN_MARKET_CAP_OTC = 50_000_000 # $50M: almost all OTC stocks are above this
 
 def _fetch_meta(sym: str) -> dict:
     from data_provider import get_ticker
@@ -162,6 +167,7 @@ def _fetch_meta(sym: str) -> dict:
             time.sleep(2 ** attempt + 1)      # 2s, 3s, 5s, 9s
 
     if info is not None and (info.get("marketCap") or info.get("exchange")):
+        last, prev = get_live_quote(sym)   # uses the same retry/fallback
         return {
             "ticker": sym,
             "company": info.get("longName") or info.get("shortName") or sym,
@@ -170,7 +176,7 @@ def _fetch_meta(sym: str) -> dict:
             "industry": info.get("industry") or "",
             "market_cap": info.get("marketCap") or 0,
             "quote_type": info.get("quoteType") or "",
-            "price": info.get("currentPrice") or info.get("regularMarketPrice") or 0,
+            "price": last or info.get("currentPrice") or info.get("regularMarketPrice") or 0,
             "country": info.get("country") or "", 
         }
     
@@ -239,7 +245,7 @@ def _build_universe_cache(force: bool = False) -> pd.DataFrame:
             futs = {ex.submit(_fetch_meta, t): t for t in todo}
             for i, fut in enumerate(as_completed(futs), 1):
                 try:
-                    row = fut.result()
+                    row = fut.result(timeout=120)
                 except Exception:
                     t = futs[fut]
                     # ADD PRICE HERE
@@ -370,7 +376,7 @@ def _row_from_dict(d: dict) -> ScreenerRow:
     )
 
 # ==================== CONFIGURATION ====================
-DEFAULT_MAX_WORKERS = 10          # total concurrent fetches (processes x threads)
+DEFAULT_MAX_WORKERS = 5           # total concurrent fetches (processes x threads)
 PROCESS_MIN_BATCH = 150           # below this, threads in one process are quicker than starting workers
 THREADS_PER_PROCESS = 4
 DEFAULT_MAX_CANDIDATES = 100
@@ -385,7 +391,7 @@ MARKET_CAP_RANGES = {
     "Mega Cap": (100_000_000_000, float("inf")),
 }
 
-EXCHANGES = ["All Exchanges", "NYSE", "NASDAQ", "AMEX", "BATS", "OTC", "NSE", "BSE"]
+EXCHANGES = ["All Exchanges", "NYSE", "NASDAQ", "AMEX", "BATS", "OTC", "NSE", "BSE", "ICE", "PNK"]
 
 SECTORS = [
     "All Sectors",
@@ -623,7 +629,7 @@ def analyze_ticker(
         valuation_method="model",
         thresholds=thresholds,
         include_ml=True,
-        light=False,
+        light=True,
         persist=False,
     )
 
@@ -644,6 +650,22 @@ def analyze_ticker(
             transient=True,
         )
 
+    # 2b. Missing price — Yahoo metadata failed (throttle / empty .info).
+    # analyze_ticker_safe computes a score from EDGAR and returns transient=False,
+    # so the row would otherwise fall through to branch 5 and be cached with
+    # stock_price=None / pe_ratio=None.
+    if res.stock_price is None:
+        debug_log.warning("RETRY_MISSING_PRICE ticker=%s score=%s pe=%s ml_score=%s px=%s mos=%s val=%s ex=%r verdict=%r transient=%s err=%r", ticker, 
+                          getattr(res, "score", None), getattr(res, "pe_ratio", None), getattr(res, "ml_score", None), getattr(res, "stock_price", None), 
+                          getattr(res, "mos_price", None), getattr(res, "value_price", None), getattr(res, "exchange", None), getattr(res, "verdict", None), 
+                          getattr(res, "transient", None), getattr(res, "error", None))
+        return ScreenerRow(
+            company=ticker, ticker=ticker,
+            score=None, stock_price=None, value_price=None, mos_price=None,
+            verdict="Retry",
+            error="missing price (Yahoo throttle?)",
+            transient=True,
+        )
     # 3. ML score via the 14-feature model ---
     ml_score = None
     try:
@@ -652,7 +674,7 @@ def analyze_ticker(
         _fin = getattr(res, "fin", None)
         _big5 = getattr(res, "big5", None)
         if _fin is None or _big5 is None:
-            _fin = fetch(ticker, light=False, persist=False)
+            _fin = fetch(ticker, light=True, persist=False) # <-- full yf_fetch
             _big5 = compute_big5(_fin) if _fin is not None else None
         _pe = getattr(res, "pe_ratio", None) or getattr(_fin, "pe_ratio_ttm", None)
         if _fin is not None and _big5 is not None and _pe is not None:
@@ -743,8 +765,17 @@ def _worker_init(sec_rate: float) -> None:
     logging.getLogger("yfinance").setLevel(logging.CRITICAL)
     logging.getLogger("urllib3").setLevel(logging.CRITICAL)
 
+    # Disable yfinance_cache in worker processes — yfc is not safe to share across
+    # concurrent workers and returns empty .info for cold-cache tickers.
+    from data_provider import disable_yfinance_cache
+    disable_yfinance_cache()
+    
+    from moatcheck.fetcher import set_yf_rate
+    set_yf_rate(1.0)     # per worker; 5 workers x 0.5 = 2.5 req/s total
     from moatcheck.edgar import set_sec_rate
-    set_sec_rate(sec_rate)  
+
+    from moatcheck.edgar import set_sec_rate
+    set_sec_rate(sec_rate)
 
 
 def _analyze_chunk(tickers: list[str], thresholds: dict | None, threads: int, time_horizon: str = "10y", discount_rate: float = 0.15, mos: float = 0.5,) -> list[ScreenerRow]:
@@ -756,55 +787,76 @@ def deep_analyze_ticker(ticker: str, thresholds_tuple: tuple) -> ScreenerRow:
     """Backward-compatible wrapper (takes the hashable thresholds tuple)."""
     return analyze_ticker(ticker, dict(thresholds_tuple) if thresholds_tuple else None)
 
-
 def refresh_prices(rows: list[ScreenerRow], chunk: int = 50) -> int:
     """Replace each row's price with the latest close and recompute its verdict.
 
     Cached rows are up to 7 days old and Yahoo's `info` price can lag by days, so the
-    verdict (price vs MOS) must not come from them. One batch download covers 200 tickers
-    in about 5 seconds. Rows whose download fails keep their previous price. Returns the
-    number of rows updated.
+    verdict (price vs MOS) must not come from them. Consumes the dict returned by
+    `get_live_prices()` (`{symbol: (last, prev, date, ...)}`). Rows whose lookup fails
+    keep their previous price. Returns the number of rows updated.
     """
-    import yfinance as yf
-    from data_provider import _shared_session
+    def _norm_sym(sym: str | None) -> str:
+        return (sym or "").strip().upper()
 
-    # Only stocks with a valuation need a fresh price (their verdict is price vs MOS). That is
-    # about a quarter of the list, which cuts a 7,600-stock refresh from ~3 min to under a minute.
+    # Only stocks with a valuation need a fresh price (their verdict is price vs MOS).
     targets = [r for r in rows if r.error is None and r.value_price and r.mos_price]
-    by_sym = {r.ticker: r for r in targets}
+    by_sym: dict[str, ScreenerRow] = {}
+    for r in targets:
+        k = _norm_sym(r.ticker)
+        if k and k not in by_sym:
+            by_sym[k] = r
+
     syms = list(by_sym)
+    if not syms:
+        return 0
 
     def _one(part: list[str]) -> int:
-        try:
-            d = yf.download(part, period="5d", progress=False, threads=True,
-                            session=_shared_session, auto_adjust=False)
-            close = d["Close"] if isinstance(d.columns, pd.MultiIndex) else d[["Close"]].rename(columns={"Close": part[0]})
-        except Exception:
+        part_norm = [_norm_sym(s) for s in part if _norm_sym(s)]
+        if not part_norm:
             return 0
+        try:
+            prices = get_live_prices(part_norm)
+        except Exception as e:            
+            debug_log.error("REFRESH_PRICES_ERR chunk_size=%d err=%r", len(part_norm), type(e).__name__, e)
+            return 0
+        if not isinstance(prices, dict) or not prices:
+            debug_log.error("REFRESH_PRICES_ERR chunk_size=%d Yahoo returned nothing", len(part_norm))
+            return 0
+
+        prices_norm = {_norm_sym(k): v for k, v in prices.items() if _norm_sym(k)}
         n = 0
-        for sym in part:
-            if sym not in close.columns:
+        now_ts = pd.Timestamp.now(tz="UTC").tz_localize(None)
+        for sym in part_norm:
+            entry = prices_norm.get(sym)
+            r = by_sym.get(sym)
+            if r is None:
                 continue
-            col = close[sym].dropna()
-            if col.empty:
+            if not isinstance(entry, (tuple, list)):
+                debug_log.debug("REFRESH_SKIP sym=%s reason=bad_entry entry=%r", sym, entry)
                 continue
-            last = pd.Timestamp(col.index[-1])
-            if last.tzinfo is not None:
-                last = last.tz_localize(None)
-            if (pd.Timestamp.now() - last).days > 7:
+            try:
+                px = float(entry[0])
+                dt = pd.Timestamp(entry[2])
+            except (TypeError, ValueError, IndexError) as exc:
+                debug_log.debug("REFRESH_SKIP sym=%s reason=parse_err entry=%r err=%r", sym, entry, exc)
                 continue
-            px = float(col.iloc[-1])
-            if px <= 0:
+            if pd.isna(dt) or px <= 0:
+                debug_log.debug("REFRESH_SKIP sym=%s reason=invalid_px_or_dt px=%r dt=%r", sym, px, dt)
                 continue
-            r = by_sym[sym]
+            if dt.tzinfo is None:
+                dt = dt.tz_localize("UTC")
+            else:
+                dt = dt.tz_convert("UTC")
+            dt_naive = dt.tz_localize(None)
+            if (now_ts - dt_naive).days > 7:
+                debug_log.debug("REFRESH_SKIP sym=%s reason=stale px=%r dt=%r now_ts=%r", sym, px, dt_naive, now_ts)
+                continue
+
             r.stock_price = px
             r.verdict = verdict_price(px, r.mos_price, r.value_price)
             n += 1
-        return n
-
+        return n    
     chunks = [syms[i:i + chunk] for i in range(0, len(syms), chunk)]
-    if not chunks:
-        return 0
     with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as ex:
         return sum(ex.map(_one, chunks))
 
@@ -820,8 +872,21 @@ def deep_analyze_batch(
 ) -> list[ScreenerRow]:
     """Analyze tickers in parallel with live results, periodic saves and one retry pass for
     transient failures. Cached rows are reused only if their thresholds and version match."""
+    
     if not tickers:
         return []
+
+    from data_provider import disable_yfinance_cache
+    disable_yfinance_cache()
+    
+    # NEW: lower Yahoo request rate (per worker process); parent/thread fallback uses this too
+    from moatcheck.fetcher import set_yf_rate
+    set_yf_rate(1.0)
+
+    debug_log.info("=" * 70)
+    debug_log.info("SCREENER_RUN_START tickers=%d workers=%d horizon=%s discount=%.2f mos=%.2f",
+                   len(tickers), max_workers, time_horizon, discount_rate, mos)
+    debug_log.info("=" * 70)
 
     now = time.time()
     cache = {k: v for k, v in _load_screener_cache().items() if _cache_entry_valid(v, now)}   # drops stale/old-format rows
@@ -843,6 +908,7 @@ def deep_analyze_batch(
         stale_cached = [r for r in rows_ if r.ticker in cached_tickers]
         if stale_cached:
             n = refresh_prices(stale_cached)
+            debug_log.info("BATCH_SUMMARY total=%d errors=%d retry=%d missing_ml=%d updated_prices=%d",len(rows_),sum(1 for r in rows_ if r.error),sum(1 for r in rows_ if getattr(r, "verdict", None) == "Retry" or getattr(r, "transient", False)),sum(1 for r in rows_ if getattr(r, "ml_score", None) is None),n,)
             if n:
                 st.caption(f"💲 Refreshed latest prices for {n:,} cached stocks")
         rows_.sort(key=lambda r: (r.score is None, -(r.score or 0)))
@@ -852,8 +918,8 @@ def deep_analyze_batch(
         st.info("✅ All results loaded from cache")
         return _finish(list(from_cache))
 
-    st.write(f"🔄 Deep analysis of **{len(to_run):,}** of {len(tickers):,} stocks "
-             f"({len(from_cache):,} reused from cache)...")
+    st.write(f"🔄 Deep analysis of **{len(to_run):,}** of {len(tickers):,} stocks " f"({len(from_cache):,} reused from cache)...")
+    debug_log.info("SCREENER_RUN_START total=%d to_run=%d from_cache=%d workers=%d", len(tickers), len(to_run), len(from_cache), max_workers)
 
     live_container = st.empty() if show_live else None
     results: list[ScreenerRow] = []
@@ -863,15 +929,36 @@ def deep_analyze_batch(
     new_cache = dict(cache)
     since_save = 0
 
+    _last_csv_flush = 0.0
     def _store(row: ScreenerRow) -> None:
-        nonlocal since_save
+        nonlocal since_save, _last_csv_flush
         if row.transient:
+            debug_log.info("CACHE_SKIP ticker=%s reason=transient verdict=%s err=%r", row.ticker, row.verdict, (row.error or "")[:120])
             return                       # never cache a hiccup
         new_cache[row.ticker] = {"cached_at": time.time(), "v": CACHE_VERSION, "row": _row_to_dict(row)}
         since_save += 1
         if since_save >= SAVE_EVERY:
             _save_screener_cache(new_cache)
             since_save = 0
+
+            # Flush partial CSV at most once every 30s so a kill still leaves recent results on disk.
+            now_m = time.monotonic()
+            if now_m - _last_csv_flush >= 30.0:
+                _last_csv_flush = now_m
+                partial_rows = [
+                    _row_from_dict(v["row"])
+                    for v in new_cache.values()
+                    if isinstance(v, dict) and isinstance(v.get("row"), dict)
+                ]
+                if partial_rows:
+                    partial_meta = {
+                        "finished_at": datetime.now().isoformat(timespec="seconds"),
+                        "partial": True,
+                        "n_cached": len(partial_rows),
+                        "settings": {"size": "All Sizes", "exchange": "All Exchanges", "sectors": [], "include_india": False},
+                        "thresholds_pct": {},}
+                    if not save_results(partial_rows, partial_meta):
+                        debug_log.warning("PARTIAL_CSV_LOCKED path=%s", RESULTS_CSV)
     
     def _good_count() -> int:
         return sum(1 for r in results if r.error is None)
@@ -917,11 +1004,17 @@ def deep_analyze_batch(
     def _run_threads(batch: list[str], workers: int, label: str, out: list) -> None:
         nonlocal processed_count
         with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
-            futs = {executor.submit(analyze_ticker, t, thresholds, time_horizon=time_horizon, discount_rate=discount_rate, mos=mos,): t for t in batch}
+            futs = {
+                executor.submit(
+                    analyze_ticker, t, thresholds,
+                    time_horizon=time_horizon, discount_rate=discount_rate, mos=mos,
+                ): t
+                for t in batch
+            }
             for fut in as_completed(futs):
                 t = futs[fut]
                 try:
-                    row = fut.result()
+                    row = fut.result(timeout=120)
                     if row is not None:
                         _record(row, out, label)
                     else:
@@ -930,51 +1023,116 @@ def deep_analyze_batch(
                             progress_bar.progress(min(1, processed_count / total))
                             status_text.text(f"{label}: {processed_count}/{total} - Found {_good_count()} good stocks (Skipped {t})")
                 except Exception as e:
-                    row = _error_row(t, e, transient=False)
+                    msg = str(e).lower()
+                    is_transient = (
+                        isinstance(e, TimeoutError)   or "429" in msg
+                        or "too many requests" in msg or "rate limit" in msg
+                        or "ratelimit" in type(e).__name__.lower())
+                    debug_log.error("THREAD_TICKER_ERR ticker=%s transient=%s err_type=%s err=%r", t, is_transient, type(e).__name__, e)
+                    row = _error_row(t, e, transient=is_transient)
                     _record(row, out, label)
 
     def _run_processes(batch: list[str], workers: int, label: str, out: list) -> None:
-        nonlocal processed_count
-        """Worker processes (real CPU parallelism) each running several fetch threads."""
-        from concurrent.futures import ProcessPoolExecutor
+            nonlocal processed_count
+            """Worker processes (real CPU parallelism) each running several fetch threads."""
+            from concurrent.futures import ProcessPoolExecutor
 
-        procs = max(2, min((os.cpu_count() or 4) - 2, -(-workers // THREADS_PER_PROCESS), 12))
-        threads = max(2, -(-workers // procs))
-        chunks = [batch[i:i + 12] for i in range(0, len(batch), 12)]
-        with ProcessPoolExecutor(max_workers=procs, initializer=_worker_init, initargs=(8 / procs,)) as ex:
-            futs = [ex.submit(_analyze_chunk, c, thresholds, threads, time_horizon,discount_rate, mos,) for c in chunks]
-            for fut in as_completed(futs):
-                for row in fut.result():
-                    if row is not None:
-                        _record(row, out, label)
-                    else:
-                        processed_count += 1
-                        if processed_count % 5 == 0 or processed_count == total:
-                            progress_bar.progress(min(1, processed_count / total))
-                            status_text.text(f"{label}: {processed_count}/{total} - Found {_good_count()} good stocks")
+            procs = max(2, min((os.cpu_count() or 4) - 2, -(-workers // THREADS_PER_PROCESS), 12))
+            threads = max(2, -(-workers // procs))
+            chunks = [batch[i:i + 12] for i in range(0, len(batch), 12)]
+            with ProcessPoolExecutor(max_workers=procs, initializer=_worker_init, initargs=(8 / procs,)) as ex:
+                futs = {
+                    ex.submit(_analyze_chunk, c, thresholds, threads, time_horizon, discount_rate, mos): c
+                    for c in chunks
+                }
+                for fut in as_completed(futs):
+                    c = futs[fut]
+                    try:
+                        chunk_rows = fut.result(timeout=300)
+                    except Exception as e:
+                        debug_log.error("PROC_CHUNK_ERR chunk_size=%d err=%r", len(c), e)
+                        for t in c:
+                            _record(_error_row(t, e, transient=True), out, label)
+                        continue
+
+                    for row in chunk_rows:
+                        if row is not None:
+                            _record(row, out, label)
+                        else:
+                            processed_count += 1
+                            if processed_count % 5 == 0 or processed_count == total:
+                                progress_bar.progress(min(1, processed_count / total))
+                                status_text.text(f"{label}: {processed_count}/{total} - Found {_good_count()} good stocks")
+
+    def _hydrate_missing_prices(rows: list[ScreenerRow]) -> list[ScreenerRow]:
+        missing_px = [
+            r.ticker for r in rows
+            if r.stock_price is None and r.score is not None
+        ]
+        if not missing_px:
+            return rows
+
+        try:
+            from data_provider import get_live_prices
+            live_map = get_live_prices(missing_px)
+        except Exception as e:
+            debug_log.warning("HYDRATE_PRICES_ERR count=%d err=%r", len(missing_px), e)
+            return rows
+
+        for r in rows:
+            if r.stock_price is None and r.ticker in live_map:
+                last_px = float(live_map[r.ticker][0])
+                if last_px > 0:
+                    r.stock_price = last_px
+                    r.transient = False
+                    if r.verdict == "Retry":
+                        r.verdict = _verdict_from_prices(r.stock_price, r.mos_price, r.value_price)
+                        r.error = ""
+        return rows
+
 
     def _run_pass(batch: list[str], workers: int, label: str) -> list[ScreenerRow]:
         out: list[ScreenerRow] = []
         if len(batch) >= PROCESS_MIN_BATCH:
             try:
                 _run_processes(batch, workers, label, out)
-                return out
+                return _hydrate_missing_prices(out)
             except Exception as e:           # pool could not start or broke: finish with threads
                 st.caption(f"ℹ️ Process pool unavailable ({type(e).__name__}); continuing with threads.")
         done = {r.ticker for r in out}
         _run_threads([t for t in batch if t not in done], workers, label, out)
-        return out
+        return _hydrate_missing_prices(out)
 
     try:
         processed_count = 0
         first = _run_pass(to_run, max_workers, "Analyzing")
+        debug_log.info("BATCH_PASS done=%d total=%d transient=%d error=%d missing_price=%d",len(first), total,sum(1 for r in first if r.transient),sum(1 for r in first if r.error and not r.transient),sum(1 for r in first if r.stock_price is None and not r.transient and not r.error),)
         retry = [r.ticker for r in first if r.transient]
+
+        # If most of the batch is transient, we're throttled — retrying now just
+        # extends the window. Leave them uncached for the next run.
+        if retry and len(retry) > 0.5 * len(first):
+            debug_log.warning("RETRY_SKIPPED transient=%d/%d (looks like throttling)", len(retry), len(first))
+            retry = []
+
         if retry:
-            status_text.text(f"Retrying {len(retry)} tickers that hit a temporary SEC/Yahoo error...")
+            MAX_RETRY_TICKERS = 50          # cap per-run retry storm; remainder stays uncached for next run
+            retry_batch = retry[:MAX_RETRY_TICKERS]
+            if len(retry) > MAX_RETRY_TICKERS:
+                debug_log.warning("RETRY_CAPPED total_transient=%d capped_to=%d", len(retry), MAX_RETRY_TICKERS)
+
+            status_text.text(f"Retrying up to {len(retry_batch)} transient tickers (1 pass max)...")
             time.sleep(5)
             results[:] = [r for r in results if not r.transient]
-            total = _good_count() + len(retry)
-            _run_pass(retry, max(2, max_workers // 5), "Retrying")
+            processed_count = _good_count()          # continue from pass-1 good count
+            total = _good_count() + len(retry_batch) # = number of rows we expect at the end
+
+            retry_out = _run_pass(retry_batch, max(2, min(4, max_workers // 5)), "Retrying")
+            transient_after = sum(1 for r in retry_out if r.transient)
+            debug_log.info(
+                "RETRY_PASS_DONE attempted=%d still_transient=%d good_now=%d",
+                len(retry_batch), transient_after, _good_count(),
+            )
         if show_live and live_container is not None:
             _show_live()
     finally:
@@ -1195,7 +1353,7 @@ def _run_screen(thresholds: dict) -> tuple[list[ScreenerRow], dict] | None:
         if SCREENER_CACHE.exists():
             SCREENER_CACHE.unlink()
 
-    universe_df = load_stock_universe(exclude_adr=True)    
+    universe_df = load_stock_universe(exclude_adr=True)
     if universe_df is None or universe_df.empty:
         st.error("⚠️ The stock universe cache is empty or failed to load. Please refresh the page and try again.")
         return None
@@ -1217,14 +1375,24 @@ def _run_screen(thresholds: dict) -> tuple[list[ScreenerRow], dict] | None:
 
     if sectors:
         universe_df = universe_df[universe_df["sector"].isin(sectors)]
-    if exchange and exchange != "All Exchanges":
-        universe_df = universe_df[universe_df["exchange"] == exchange]
+    
+    # --- Exchange filter ---
+    ex_u = universe_df["exchange"].astype(str).str.upper()
+    all_exchanges = (exchange == "All Exchanges")
+    if not all_exchanges:
+        universe_df = universe_df[ex_u == exchange.upper()]
+    
+    # --- Market-cap filter ---
+    # "All Exchanges" + "All Sizes" => no market-cap floor at all.
     if min_mcap > 0:
         universe_df = universe_df[universe_df["market_cap"] >= min_mcap]
-    else:
-        # If "All Sizes" is selected, implicitly drop micro-caps to avoid OTC shells
-        universe_df = universe_df[universe_df["market_cap"] >= MIN_MARKET_CAP]
-        
+    elif not all_exchanges:
+        if exchange.upper() in ("OTC", "PNK", "ICE"):
+            universe_df = universe_df[universe_df["market_cap"] >= MIN_MARKET_CAP_OTC]
+        else:
+            universe_df = universe_df[universe_df["market_cap"] >= MIN_MARKET_CAP]
+    # else: All Exchanges + All Sizes -> no mcap filter
+
     if max_mcap < float("inf"):
         universe_df = universe_df[universe_df["market_cap"] <= max_mcap]
 
@@ -1395,7 +1563,7 @@ def _render_advanced() -> None:
     """Rarely used controls and data upkeep, kept out of the way."""
     a1, a2 = st.columns(2)
     with a1:
-        st.slider("Parallel workers", min_value=8, max_value=128, step=8, key="scr_workers",
+        st.slider("Parallel workers", min_value=4, max_value=16, step=2, key="scr_workers",
                   help="How many stocks are fetched at once. More is faster until Yahoo or SEC start throttling.")
         st.checkbox("Show results live while screening", key="scr_live")
     with a2:

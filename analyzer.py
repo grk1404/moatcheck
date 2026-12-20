@@ -342,6 +342,7 @@ def render_analyzer() -> None:
     selected_growth_mode = st.session_state.get("valuation_growth_mode", _MODEL_MODE)
     
     val = st.session_state.get("valuation_growth_result")
+    _res = None
 
     # Resolve the radio button to a growth override (None = use Model growth)
     if selected_growth_mode == _MODEL_MODE:
@@ -354,6 +355,7 @@ def render_analyzer() -> None:
         )
 
     if val is None:
+        _is_custom = selected_growth_mode == "Custom"
         _res = analyze_ticker_safe(
             symbol,
             fin=fin,
@@ -363,7 +365,9 @@ def render_analyzer() -> None:
             growth_override=_growth_override,
             valuation_method="model",
             include_ml=False,
+            is_custom_growth=_is_custom,
         )
+        st.session_state["valuation_analysis_res"] = _res
         
         print(
             f"[ANALYZER] {symbol} | mode={selected_growth_mode} | "
@@ -455,14 +459,25 @@ def render_analyzer() -> None:
         tip = tip_raw.replace('"', "&quot;")
         col.markdown(f'<div style="color: rgba(250,250,250,0.6); font-size: 0.875rem;">Verdict <span title="{tip}" style="cursor: help; color: #4CAF50; margin-left: 4px; font-size: 0.9rem;">&#9432;</span></div><div style="font-size: 2.0rem; font-weight: 400; line-height: 1.2; color: {_COLOR_HEX[color]};">{verdict}</div><div style="font-size: 0.72rem; color: #9aa0a6; line-height: 1.3; margin-top: 0.2rem;">{detail}</div>', unsafe_allow_html=True)
 
-    _res = None
+    _analysis_res = locals().get("_res")
+    if _analysis_res is not None:
+        st.session_state["valuation_analysis_res"] = _analysis_res
+    else:
+        _analysis_res = st.session_state.get("valuation_analysis_res")
+
     if val is None:
-        if _res and getattr(_res, "growth_source", "").startswith("Runway Check"):
-            st.info(f"ℹ️ **Negative EPS detected.** The EPS growth model doesn't apply. Scroll down to the **DCF Method Valuation** and **Other Intrinsic Value Methods** sections below to see the cash-flow based valuations.")
+        _g_src = getattr(_analysis_res, "growth_source", "") if _analysis_res is not None else ""
+        _err = getattr(_analysis_res, "error", None) if _analysis_res is not None else None
+        if _g_src.startswith("Runway Check"):
+            st.info("ℹ️ **Negative EPS detected.** The EPS growth model doesn't apply. Scroll down to the **DCF Method Valuation** and **Other Intrinsic Value Methods** sections below to see the cash-flow based valuations.")
+        elif _err:
+            st.warning(f"⚠️ Cannot compute a Value Price: {_err}")
         else:
             _has_positive_eps = (not fin.eps.empty) and bool((fin.eps > 0).any())
-            if not _has_positive_eps: st.warning("⚠️ No Value Price: this company has no profitable year on record...")
-            else: st.warning("⚠️ Cannot compute a Value Price with the selected growth source...")
+            if not _has_positive_eps:
+                st.warning("⚠️ No Value Price: no positive annual EPS in fetched history (common on foreign/ADR tickers or incomplete statements).")
+            else:
+                st.warning("⚠️ Cannot compute a Value Price with the selected growth source.")
 
     v_verdict, v_detail, v_color = _verdict_price(fin.current_price, val.mos_price if val else None, val.value_price if val else None)
 
@@ -637,8 +652,34 @@ def render_analyzer() -> None:
     v1, v2, v3, v4, v5 = st.columns(5)
     v1.metric("Value Price / Intrinsic Value", _fmt_money(val.value_price, fin.exchange, fin.ticker) if val else "n/a")
     if val:
-        _src_label = {_MODEL_MODE: "model", "Value conservative": "conservative", "Custom": "custom", "Big 5 EPS growth": "Big 5 EPS", "Analyst 5Y growth": "analyst"}.get(st.session_state.get("valuation_calculated_mode"), val.growth_source)
-        v1.markdown(f'<div style="font-size:0.850rem; color:#ACE1AF; white-space:nowrap; overflow:visible;">Growth used: {val.growth_rate * 100:.1f}% ({_src_label})</div>', unsafe_allow_html=True)
+        _calc_mode = st.session_state.get("valuation_calculated_mode") or ""
+        _is_custom = (selected_growth_mode == "Custom") or (_calc_mode == "Custom")
+        _src_label = {
+            _MODEL_MODE: "model",
+            "Value conservative": "conservative",
+            "Custom": "custom",
+            "Big 5 EPS growth": "Big 5 EPS",
+            "Analyst 5Y growth": "analyst",
+        }.get("Custom" if _is_custom else _calc_mode, val.growth_source)
+
+        _raw_g = val.growth_rate
+        _src_text = val.growth_source or _calc_mode
+        if _is_custom:
+            _effective_g = _raw_g
+            _cap_note = ""
+        elif _raw_g > 0.40 + 1e-6 and ("capped" in _src_text.lower() or "runway check" in _src_text.lower()):
+            _effective_g = 0.40
+            _cap_note = f" (capped from {_raw_g * 100:.1f}%)"
+        else:
+            _effective_g = _raw_g
+            _cap_note = ""
+
+        v1.markdown(
+            f'<div style="font-size:0.850rem; color:#ACE1AF; white-space:nowrap; overflow:visible;">'
+            f'Growth used: {_effective_g * 100:.1f}%{_cap_note} ({_src_label})'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
     # Show a clear info banner if the Median fallback was triggered
     _g_src = getattr(val, "growth_source", "") if val else ""
     if _g_src == "Runway Check (Negative EPS -> Median)":
@@ -679,7 +720,7 @@ def render_analyzer() -> None:
                 value=10,
                 key="custom_growth_rate",
                 min_value=1,
-                max_value=100,
+                max_value=500,
                 step=1,
                 format="%d",
                 disabled=(selected_growth_mode != "Custom"),
@@ -744,6 +785,7 @@ def render_analyzer() -> None:
         st.session_state["valuation_discount_rate"] = selected_discount
         st.session_state["valuation_mos_pct"] = selected_mos_pct
         st.session_state["valuation_growth_result"] = None
+        st.session_state.pop("valuation_analysis_res", None)
         if revalue_button:
             st.rerun()
 
