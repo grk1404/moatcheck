@@ -376,10 +376,8 @@ def _render_insider_trading_panel() -> None:
                 )
             )
 
-        summary_df["Total Value"] = summary_df["Total_Value_USD"].apply(
-            lambda v: f"${v/1e6:,.2f}M" if v >= 1e6 else f"${v:,.0f}"
-        )
-        summary_df = summary_df.sort_values("Total_Value_USD", ascending=False)
+        if "Plans_10b5_1" in summary_df.columns:
+            summary_df["Plans_10b5_1"] = summary_df["Plans_10b5_1"].astype(str)
 
         st.markdown("**Grouped Totals (Ticker + Action)**")
         sum_cols = [
@@ -387,11 +385,55 @@ def _render_insider_trading_panel() -> None:
             for c in ["Ticker", "Action", "Trades", "Total_Shares", "Total Value", "Plans_10b5_1"]
             if c in summary_df.columns
         ]
-        sum_styled = summary_df[sum_cols].style
-        if "Action" in sum_cols:
-            sum_styled = sum_styled.map(_color_action, subset=["Action"])
-        sum_styled = sum_styled.set_properties(**{"text-align": "center"})
-        st.dataframe(sum_styled, use_container_width=True, hide_index=True)
+
+        header_labels = {
+            "Ticker": "Ticker",
+            "Action": "Action",
+            "Trades": "Trades",
+            "Total_Shares": "Shares",
+            "Total Value": "Total Value",
+            "Plans_10b5_1": "10b5-1 Plans",
+        }
+        center_cols = {"Trades", "Plans_10b5_1"}
+
+        ths = "".join(
+            f"<th style='text-align:{'center' if c in center_cols else 'left'};"
+            f"padding:8px 12px;border-bottom:1px solid rgba(250,250,250,0.18);'>"
+            f"{header_labels.get(c, c)}</th>"
+            for c in sum_cols
+        )
+
+        rows_html = []
+        for _, row in summary_df[sum_cols].iterrows():
+            tds = []
+            for c in sum_cols:
+                val = row[c]
+                align = "center" if c in center_cols else "left"
+                extra = ""
+                if c == "Action":
+                    low = str(val).strip().lower()
+                    if low == "buy":
+                        extra = "color:#22c55e;font-weight:600;"
+                    elif low == "sell":
+                        extra = "color:#ef4444;font-weight:600;"
+                if c == "Total_Shares" and pd.notna(val):
+                    text = f"{int(val):,}"
+                else:
+                    text = str(val)
+                tds.append(
+                    f"<td style='text-align:{align};padding:6px 12px;{extra}"
+                    f"border-bottom:1px solid rgba(250,250,250,0.08);'>{text}</td>"
+                )
+            rows_html.append(f"<tr>{''.join(tds)}</tr>")
+
+        table_html = (
+            "<div style='width:100%;overflow-x:auto;margin-bottom:0.75rem;'>"
+            "<table style='width:100%;border-collapse:collapse;table-layout:fixed;'>"
+            f"<thead><tr>{ths}</tr></thead>"
+            f"<tbody>{''.join(rows_html)}</tbody>"
+            "</table></div>"
+        )
+        st.markdown(table_html, unsafe_allow_html=True)
 
     # 2. Detail Table (clustered + Group Total applied before styling)
     disp = filtered.copy()
