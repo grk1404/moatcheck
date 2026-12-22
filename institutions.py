@@ -206,112 +206,546 @@ def fetch_institutional_activity(fund_name: str, cik: str) -> dict:
     except Exception as e:
         return {"error": str(e)}
 
+def _load_portfolio_tickers() -> list[str]:
+    """Resolve user's investment tickers from investments.get_holding_tickers()."""
+    from investments import get_holding_tickers
+    tickers: list[str] = []
+
+    try:
+        from investments import get_holding_tickers
+
+        raw = get_holding_tickers()
+        if isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                if isinstance(item, (list, tuple)) and item:
+                    tickers.append(str(item[0]).strip().upper())
+                elif isinstance(item, str):
+                    tickers.append(item.strip().upper())
+    except Exception:
+        pass
+
+    if not tickers:
+        for key in ("portfolio_tickers", "holdings_tickers", "watchlist_tickers", "alert_tickers"):
+            val = st.session_state.get(key)
+            if isinstance(val, (list, tuple, set)):
+                tickers.extend(str(t).strip().upper() for t in val if str(t).strip())
+
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for t in tickers:
+        sym = t.replace(".", "-").strip()
+        if sym and sym not in seen:
+            seen.add(sym)
+            cleaned.append(sym)
+
+    return cleaned or ["AAPL", "MSFT", "NVDA", "TSM", "ULTA"]
+
+def _reset_form4_tickers_to_portfolio(default_csv: str) -> None:
+    st.session_state["form4_tickers"] = default_csv
+
+def _render_insider_trading_panel() -> None:
+    st.markdown("### 🕵️ Insider Trading (Form 4 Open-Market Activity)")
+    st.caption(
+        "Defaults to all of your investment tickers; edit the box to scan custom tickers "
+        "or click Load My Investment Portfolio Tickers to reset, then click Execute."
+    )
+
+    portfolio_tickers = _load_portfolio_tickers()
+    default_csv = ", ".join(portfolio_tickers)
+    st.session_state.setdefault("form4_tickers", default_csv)
+
+    col_t, col_btn, col_d, col_v = st.columns([3, 1.3, 1, 1])
+    with col_t:
+        raw_tickers = st.text_input(
+            f"Tickers ({len(portfolio_tickers)} in portfolio default)",
+            key="form4_tickers",
+        )
+    with col_btn:
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.button(
+            "↩️ Load My Investment Portfolio Tickers",
+            use_container_width=True,
+            key="form4_reset_portfolio",
+            on_click=_reset_form4_tickers_to_portfolio,
+            args=(default_csv,),
+        )
+    with col_d:
+        lookback_days = st.selectbox("Lookback", [30, 60, 90, 180], index=2, key="form4_days")
+    with col_v:
+        min_val = st.number_input("Min Value ($)", min_value=0, value=100_000, step=50_000, key="form4_min_usd")
+
+    col_chk, col_help, col_exec = st.columns([2.2, 3.8, 1], vertical_alignment="center")
+    with col_chk:
+        exclude_10b5_1 = st.checkbox(
+            "Exclude 10b5-1 plans (when detectable)",
+            value=False,
+            key="form4_no_10b5_1",
+            help="Rule 10b5-1 trades are pre-scheduled in advance; excluding them highlights discretionary filings.",
+        )
+    with col_help:
+        st.caption("Pre-scheduled trading plans set up ahead of time (lower conviction than ad-hoc trades).")
+    with col_exec:
+        run_scan = st.button(
+            "▶️ Execute",
+            type="primary",
+            use_container_width=True,
+            key="form4_execute_scan",
+        )
+
+    tickers = tuple(t.strip().upper() for t in raw_tickers.split(",") if t.strip())
+    if not tickers:
+        st.info("Enter at least one ticker.")
+        return
+
+    st.session_state.setdefault("form4_scan_result", None)
+    st.session_state.setdefault("form4_scan_meta", None)
+
+    if run_scan:
+        with st.spinner(f"Scanning Form 4 filings for {len(tickers)} tickers..."):
+            df_scan = fetch_form4_cluster_buys(
+                tickers,
+                lookback_days=lookback_days,
+                min_value_usd=float(min_val),
+            )
+        st.session_state["form4_scan_result"] = df_scan
+        st.session_state["form4_scan_meta"] = {
+            "count": len(tickers),
+            "lookback_days": lookback_days,
+            "min_val": float(min_val),
+        }
+
+    df_buys = st.session_state.get("form4_scan_result")
+    if df_buys is None:
+        st.info("Select or load tickers, adjust filters if needed, then click **Execute**.")
+        return
+
+    if df_buys.empty:
+        st.info("No qualifying Form 4 open-market transactions found for that window.")
+        return
+
+    filtered = df_buys.copy()
+
+    # Optional Action filter (All / Buy / Sell)
+    if "Action" in filtered.columns:
+        action_choice = st.radio(
+            "Transaction Type",
+            options=["All", "Buy", "Sell"],
+            horizontal=True,
+            key="form4_action_filter",
+        )
+        if action_choice != "All":
+            filtered = filtered[filtered["Action"] == action_choice]
+
+    if exclude_10b5_1 and "Plan_10b5_1" in filtered.columns:
+        filtered = filtered[
+            filtered["Plan_10b5_1"].astype(str).str.strip().str.lower() != "yes"
+        ]
+
+    if filtered.empty:
+        st.info("No qualifying Form 4 transactions remain with the current filters.")
+        return
+
+    def _color_action(val: str) -> str:
+        v = str(val).strip().lower()
+        if v == "buy":
+            return "color: #22c55e; font-weight: 600;"
+        if v == "sell":
+            return "color: #ef4444; font-weight: 600;"
+        return ""
+
+    # 1. Grouped Totals (Ticker + Action)
+    if {"Ticker", "Action", "Value_USD"}.issubset(filtered.columns):
+        if "Plan_10b5_1" in filtered.columns:
+            summary_df = (
+                filtered.assign(_is_10b5_1=filtered["Plan_10b5_1"].astype(str).str.strip().str.lower() == "yes")
+                .groupby(["Ticker", "Action"], as_index=False)
+                .agg(
+                    Trades=("Value_USD", "count"),
+                    Total_Shares=("Shares", "sum") if "Shares" in filtered.columns else ("Value_USD", "count"),
+                    Total_Value_USD=("Value_USD", "sum"),
+                    Plans_10b5_1=("_is_10b5_1", "sum"),
+                )
+            )
+        else:
+            summary_df = (
+                filtered.groupby(["Ticker", "Action"], as_index=False)
+                .agg(
+                    Trades=("Value_USD", "count"),
+                    Total_Shares=("Shares", "sum") if "Shares" in filtered.columns else ("Value_USD", "count"),
+                    Total_Value_USD=("Value_USD", "sum"),
+                )
+            )
+
+        summary_df["Total Value"] = summary_df["Total_Value_USD"].apply(
+            lambda v: f"${v/1e6:,.2f}M" if v >= 1e6 else f"${v:,.0f}"
+        )
+        summary_df = summary_df.sort_values("Total_Value_USD", ascending=False)
+
+        st.markdown("**Grouped Totals (Ticker + Action)**")
+        sum_cols = [
+            c
+            for c in ["Ticker", "Action", "Trades", "Total_Shares", "Total Value", "Plans_10b5_1"]
+            if c in summary_df.columns
+        ]
+        sum_styled = summary_df[sum_cols].style
+        if "Action" in sum_cols:
+            sum_styled = sum_styled.map(_color_action, subset=["Action"])
+        sum_styled = sum_styled.set_properties(**{"text-align": "center"})
+        st.dataframe(sum_styled, use_container_width=True, hide_index=True)
+
+    # 2. Detail Table (clustered + Group Total applied before styling)
+    disp = filtered.copy()
+    disp["Value"] = disp["Value_USD"].apply(
+        lambda v: f"${v/1e6:,.2f}M" if v >= 1e6 else f"${v:,.0f}"
+    )
+    cols = [
+        c
+        for c in [
+            "Filed",
+            "Ticker",
+            "Action",
+            "Insider",
+            "Role",
+            "Shares",
+            "Value",
+            "Remaining",
+            "Pct_Owned",
+            "Plan_10b5_1",
+        ]
+        if c in disp.columns
+    ]
+
+    group_view = st.checkbox("Cluster rows by Ticker & Action", value=True, key="form4_cluster_rows")
+    if group_view and {"Ticker", "Action", "Value_USD"}.issubset(disp.columns):
+        group_totals = disp.groupby(["Ticker", "Action"])["Value_USD"].transform("sum")
+        disp = (
+            disp.assign(_Group_Total_USD=group_totals)
+            .sort_values(
+                by=["_Group_Total_USD", "Ticker", "Action", "Filed"],
+                ascending=[False, True, True, False],
+            )
+        )
+        disp["Group Total"] = disp["_Group_Total_USD"].apply(
+            lambda v: f"${v/1e6:,.2f}M" if v >= 1e6 else f"${v:,.0f}"
+        )
+        if "Group Total" not in cols:
+            insert_at = cols.index("Value") + 1 if "Value" in cols else len(cols)
+            cols = cols[:insert_at] + ["Group Total"] + cols[insert_at:]
+
+    styled = disp[cols].style
+    if "Action" in cols:
+        styled = styled.map(_color_action, subset=["Action"])
+    styled = styled.set_properties(**{"text-align": "center"})
+    st.dataframe(styled, use_container_width=True, hide_index=True)
+
 
 def render_institutional_activity():
     st.header("🏛️ Institutional Activity (13F)")
-    st.caption("Aggregated view of what major hedge funds and institutions are buying and selling. "
-               "Updated quarterly based on the latest SEC 13F filings.")
+    st.caption(
+        "Aggregated view of what major hedge funds and institutions are buying and selling. "
+        "Updated quarterly based on the latest SEC 13F filings."
+    )
+    st.info(
+        "💡 Tip: Loading the full list of funds can take 10-15 seconds the first time. "
+        "Results are cached for 24 hours."
+    )
 
-    st.info("💡 Tip: Loading the full list of funds can take 10-15 seconds the first time. "
-            "Results are cached for 24 hours.")
+    st.session_state.setdefault("inst_mode", None)
+    st.session_state.setdefault("inst_13f_bundle", None)
 
-    if st.button("🔄 Load Aggregated Activity", type="primary", use_container_width=True):
-        all_exits = []
-        all_errors = []
+    btn_13f, btn_insider = st.columns(2)
+    with btn_13f:
+        if st.button("🔄 Load 13F Activity", type="primary", use_container_width=True):
+            st.session_state["inst_mode"] = "13f"
 
-        progress_bar = st.progress(0, text="Fetching latest 13F filings...")
-        total_funds = len(FAMOUS_FUNDS)
+            all_exits = []
+            all_errors = []
 
-        for i, (fund_name, cik) in enumerate(FAMOUS_FUNDS.items()):
-            progress_bar.progress((i + 1) / total_funds, text=f"Fetching {fund_name}...")
+            progress_bar = st.progress(0, text="Fetching latest 13F filings...")
+            total_funds = len(FAMOUS_FUNDS)
 
-            data = fetch_institutional_activity(fund_name, cik)
-            if "error" in data:
-                all_errors.append(f"{fund_name}: {data['error']}")
+            for i, (fund_name, cik) in enumerate(FAMOUS_FUNDS.items()):
+                progress_bar.progress((i + 1) / total_funds, text=f"Fetching {fund_name}...")
+
+                data = fetch_institutional_activity(fund_name, cik)
+                if "error" in data:
+                    all_errors.append(f"{fund_name}: {data['error']}")
+                    continue
+
+                for _, row in data["exits"].iterrows():
+                    ticker = row.get("Ticker") or row.get("Issuer")
+                    if ticker:
+                        all_exits.append({
+                            "Fund": fund_name,
+                            "Ticker": ticker,
+                            "Company": row.get("Issuer", ""),
+                            "Value": float(row.get("PrevValue", 0)) * 1000,
+                            "Status": "EXIT",
+                        })
+
+            progress_bar.empty()
+
+            consensus_buys, raw_buys, buy_errors = compute_consensus_buys(min_funds=1, top_n=20)
+            all_errors.extend(buy_errors)
+
+            st.session_state["inst_13f_bundle"] = {
+                "consensus_buys": consensus_buys,
+                "raw_buys": raw_buys,
+                "df_exits": pd.DataFrame(all_exits),
+                "all_errors": all_errors,
+            }
+
+    with btn_insider:
+        if st.button("🕵️ Load Insider Trading", use_container_width=True):
+            st.session_state["inst_mode"] = "insider"
+
+    if st.session_state["inst_mode"] == "insider":
+        _render_insider_trading_panel()
+        return
+
+    bundle = st.session_state.get("inst_13f_bundle")
+    if not bundle:
+        return
+
+    consensus_buys = bundle["consensus_buys"]
+    raw_buys = bundle["raw_buys"]
+    df_exits = bundle["df_exits"]
+    all_errors = bundle["all_errors"]
+
+    if all_errors:
+        with st.expander(f"⚠️ {len(all_errors)} funds could not be loaded"):
+            for e in all_errors:
+                st.write(e)
+
+    if consensus_buys.empty and df_exits.empty:
+        st.warning("No 13F data available for the selected funds.")
+        return
+
+    # --- OUTLIER 1: Most Bought Stocks (Consensus) ---
+    st.markdown("### 🟢 Top Consensus Buys")
+    st.caption(
+        "Stocks bought by the most hedge funds this quarter. "
+        "Multiple funds buying the same ticker is a strong signal."
+    )
+
+    if not consensus_buys.empty:
+        disp_consensus = consensus_buys.copy()
+        disp_consensus["Total Value"] = disp_consensus["Total_Value_Bought"].apply(
+            lambda v: f"${v/1e9:,.2f}B" if v >= 1e9 else f"${v/1e6:,.2f}M"
+        )
+        st.dataframe(
+            disp_consensus[["Ticker", "Company", "Funds_Buying", "Total Value", "Funds_List"]],
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("No new buys recorded in the latest filings.")
+
+    # --- OUTLIER 2: Biggest Single Buys (Whale Moves) ---
+    st.markdown("### 🐋 Largest Single Fund Buys")
+    st.caption(
+        "The single biggest new positions opened this quarter, "
+        "regardless of how many funds bought them."
+    )
+
+    if not raw_buys.empty:
+        top_single_buys = raw_buys.sort_values(by="Value", ascending=False).head(15).copy()
+        top_single_buys["Value"] = top_single_buys["Value"].apply(
+            lambda v: f"${v/1e9:,.2f}B" if v >= 1e9 else f"${v/1e6:,.2f}M"
+        )
+        st.dataframe(
+            top_single_buys[["Fund", "Ticker", "Company", "Value"]],
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("No new buys recorded in the latest filings.")
+
+    # --- OUTLIER 3: Major Exits ---
+    st.markdown("### 🔴 Major Exits")
+    st.caption(
+        "Stocks that were completely sold off by multiple funds, "
+        "or where a single fund dumped a massive position."
+    )
+
+    if not df_exits.empty:
+        consensus_exits = (
+            df_exits.groupby(["Ticker", "Company"], as_index=False)
+            .agg(
+                Funds_Exiting=("Fund", "count"),
+                Total_Value_Sold=("Value", "sum"),
+                Funds_List=("Fund", lambda x: ", ".join(sorted(set(x)))),
+            )
+            .sort_values(by=["Funds_Exiting", "Total_Value_Sold"], ascending=[False, False])
+        )
+        consensus_exits["Total Value"] = consensus_exits["Total_Value_Sold"].apply(
+            lambda v: f"${v/1e9:,.2f}B" if v >= 1e9 else f"${v/1e6:,.2f}M"
+        )
+        st.dataframe(
+            consensus_exits[["Ticker", "Company", "Funds_Exiting", "Total Value", "Funds_List"]].head(20),
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("No full exits recorded in the latest filings.")
+
+#====================== FORM 4 + 13D/13G INSIDER TRADING ======================
+import yfinance as yf
+
+@st.cache_data(ttl=3600 * 24, show_spinner=False)
+def _get_shares_outstanding(ticker: str) -> float | None:
+    try:
+        info = yf.Ticker(ticker).fast_info
+        shares = getattr(info, "shares", None)
+        return float(shares) if shares and shares > 0 else None
+    except Exception:
+        return None
+
+@st.cache_data(ttl=3600 * 6, show_spinner=False)
+def fetch_form4_cluster_buys(
+    tickers: tuple[str, ...],
+    lookback_days: int = 90,
+    min_value_usd: float = 100_000.0,
+) -> pd.DataFrame:
+    if not tickers:
+        return pd.DataFrame()
+
+    cutoff = (pd.Timestamp.today().normalize() - pd.Timedelta(days=lookback_days)).date()
+    rows = []
+
+    for raw_sym in tickers:
+        sym = raw_sym.strip().upper().replace(".", "-")
+        if not sym:
+            continue
+
+        filings = []
+        try:
+            raw_filings = Company(sym).get_filings(form="4")
+            if raw_filings is not None:
+                recent = raw_filings.latest(25) if hasattr(raw_filings, "latest") else raw_filings
+                if recent is not None:
+                    filings = recent if isinstance(recent, (list, tuple)) else list(recent)
+        except Exception:
+            continue
+
+        for f in filings:
+            if f is None:
+                continue
+            filed_raw = getattr(f, "filing_date", None)
+            filed_dt = pd.to_datetime(filed_raw, errors="coerce")
+            if pd.notna(filed_dt) and filed_dt.date() < cutoff:
+                continue
+            filed_str = filed_dt.strftime("%Y-%m-%d") if pd.notna(filed_dt) else str(filed_raw or "")
+
+            try:
+                obj = f.obj()
+                if obj is None or not hasattr(obj, "to_dataframe"):
+                    continue
+                df = obj.to_dataframe()
+                if df is None or df.empty:
+                    continue
+            except Exception:
                 continue
 
-            for _, row in data["exits"].iterrows():
-                ticker = row.get("Ticker") or row.get("Issuer")
-                if ticker:
-                    all_exits.append({
-                        "Fund": fund_name,
-                        "Ticker": ticker,
-                        "Company": row.get("Issuer", ""),
-                        "Value": float(row.get("PrevValue", 0)) * 1000,
-                        "Status": "EXIT",
-                    })
+            # Optional 10b5-1 detection from Form 4 object if present
+            # Replace the old getattr(obj, "rule_10b5_1", False) line with this:
+            plan_10b5_1 = False
+            try:
+                if hasattr(obj, "get_ownership_summary"):
+                    summary = obj.get_ownership_summary()
+                    if summary is not None and hasattr(summary, "has_10b5_1_plan"):
+                        plan_10b5_1 = bool(summary.has_10b5_1_plan)
+            except Exception:
+                plan_10b5_1 = False
+            
+            # Filter strictly to open-market purchases ('P')
+            if "Code" not in df.columns:
+                continue
+            codes = df["Code"].astype(str).str.strip().str.upper()
+            txns = df[codes.isin(["P", "S"])].copy()
+            if txns.empty:
+                continue
 
-        progress_bar.empty()
-
-        consensus_buys, raw_buys, buy_errors = compute_consensus_buys(min_funds=1, top_n=20)
-        all_errors.extend(buy_errors)
-
-        if all_errors:
-            with st.expander(f"⚠️ {len(all_errors)} funds could not be loaded"):
-                for e in all_errors:
-                    st.write(e)
-
-        df_exits = pd.DataFrame(all_exits)
-
-        if consensus_buys.empty and df_exits.empty:
-            st.warning("No 13F data available for the selected funds.")
-            return
-
-        # --- OUTLIER 1: Most Bought Stocks (Consensus) ---
-        st.markdown("### 🟢 Top Consensus Buys")
-        st.caption("Stocks bought by the most hedge funds this quarter. Multiple funds buying the same ticker is a strong signal.")
-
-        if not consensus_buys.empty:
-            disp_consensus = consensus_buys.copy()
-            disp_consensus["Total Value"] = disp_consensus["Total_Value_Bought"].apply(
-                lambda v: f"${v/1e9:,.2f}B" if v >= 1e9 else f"${v/1e6:,.2f}M"
-            )
-            st.dataframe(
-                disp_consensus[["Ticker", "Company", "Funds_Buying", "Total Value", "Funds_List"]],
-                use_container_width=True,
-                hide_index=True,
-            )
-        else:
-            st.info("No new buys recorded in the latest filings.")
-
-        # --- OUTLIER 2: Biggest Single Buys (Whale Moves) ---
-        st.markdown("### 🐋 Largest Single Fund Buys")
-        st.caption("The single biggest new positions opened this quarter, regardless of how many funds bought them.")
-
-        if not raw_buys.empty:
-            top_single_buys = raw_buys.sort_values(by="Value", ascending=False).head(15).copy()
-            top_single_buys["Value"] = top_single_buys["Value"].apply(
-                lambda v: f"${v/1e9:,.2f}B" if v >= 1e9 else f"${v/1e6:,.2f}M"
-            )
-            st.dataframe(
-                top_single_buys[["Fund", "Ticker", "Company", "Value"]],
-                use_container_width=True,
-                hide_index=True,
-            )
-        else:
-            st.info("No new buys recorded in the latest filings.")
-
-        # --- OUTLIER 3: Major Exits ---
-        st.markdown("### 🔴 Major Exits")
-        st.caption("Stocks that were completely sold off by multiple funds, or where a single fund dumped a massive position.")
-
-        if not df_exits.empty:
-            consensus_exits = (
-                df_exits.groupby(["Ticker", "Company"], as_index=False)
-                .agg(
-                    Funds_Exiting=("Fund", "count"),
-                    Total_Value_Sold=("Value", "sum"),
-                    Funds_List=("Fund", lambda x: ", ".join(sorted(set(x)))),
+            for _, r in txns.iterrows():
+                shares = pd.to_numeric(r.get("Shares", 0), errors="coerce")
+                price = pd.to_numeric(r.get("Price", 0), errors="coerce")
+                val = pd.to_numeric(r.get("Value", None), errors="coerce")
+                if pd.isna(val) or val <= 0:
+                    val = (shares * price) if (pd.notna(shares) and pd.notna(price)) else 0.0
+                if pd.isna(val) or val < min_value_usd:
+                    continue
+                rem_shares = pd.to_numeric(r.get("Remaining Shares", None), errors="coerce")
+                shares_out = _get_shares_outstanding(sym)
+                pct_owned = (float(rem_shares) / shares_out * 100.0) if (pd.notna(rem_shares) and shares_out) else None
+                code = str(r.get("Code", "")).strip().upper()
+                rows.append(
+                    {
+                        "Filed": filed_str,
+                        "Trade Date": str(r.get("Date", "")),
+                        "Ticker": sym,
+                        "Action": "Buy" if code == "P" else "Sell",
+                        "Insider": str(r.get("Insider", "")).strip(),
+                        "Role": str(r.get("Position", "")).strip(),
+                        "Shares": int(shares) if pd.notna(shares) else 0,
+                        "Price": float(price) if pd.notna(price) else 0.0,
+                        "Value_USD": float(val),
+                        "Remaining": int(rem_shares) if pd.notna(rem_shares) else None,
+                        "Pct_Owned": f"{pct_owned:.2f}%" if pct_owned is not None else "—",
+                        "Plan_10b5_1": "Yes" if plan_10b5_1 else "No",
+                        
+                    }
                 )
-                .sort_values(by=["Funds_Exiting", "Total_Value_Sold"], ascending=[False, False])
-            )
-            consensus_exits["Total Value"] = consensus_exits["Total_Value_Sold"].apply(
-                lambda v: f"${v/1e9:,.2f}B" if v >= 1e9 else f"${v/1e6:,.2f}M"
-            )
-            st.dataframe(
-                consensus_exits[["Ticker", "Company", "Funds_Exiting", "Total Value", "Funds_List"]].head(20),
-                use_container_width=True,
-                hide_index=True,
-            )
-        else:
-            st.info("No full exits recorded in the latest filings.")
+
+    if not rows:
+        return pd.DataFrame()
+
+    out = pd.DataFrame(rows)
+    out = out.sort_values(by=["Filed", "Value_USD"], ascending=[False, False]).reset_index(drop=True)
+    return out
+
+
+@st.cache_data(ttl=43200, show_spinner=False)
+def fetch_13dg_filings(
+    tickers: tuple[str, ...],
+    lookback_days: int = 180,
+) -> pd.DataFrame:
+    """Fetch recent Schedule 13D / 13G (and /A) filings for a tuple of tickers."""
+    from datetime import date, timedelta
+
+    cutoff = date.today() - timedelta(days=lookback_days)
+    rows: list[dict] = []
+    forms = ["SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A"]
+
+    for sym in sorted({t.strip().upper() for t in tickers if t}):
+        filings = []
+        try:
+            raw_filings = Company(sym).get_filings(form=forms)
+            if raw_filings is not None:
+                recent = raw_filings.latest(15) if hasattr(raw_filings, "latest") else raw_filings
+                if recent is not None:
+                    filings = recent if isinstance(recent, (list, tuple)) else list(recent)
+        except Exception:
+            continue
+
+        for f in filings:
+            if f is None:
+                continue
+            filed = getattr(f, "filing_date", None)
+            if filed and filed < cutoff:
+                continue
+            form_type = _clean_str(getattr(f, "form", ""))
+            filer = _clean_str(getattr(f, "company", ""))            
+
+            rows.append({
+                "Ticker": sym,
+                "Form": form_type,
+                "Type": "Activist (13D)" if "13D" in form_type else "Passive 5%+ (13G)",
+                "Filer": filer,
+                "Percent": _clean_float(pct, default=None) if pct is not None else None,
+                "Filed": str(filed or ""),
+            })
+
+    if not rows:
+        return pd.DataFrame()
+
+    return pd.DataFrame(rows).sort_values(by="Filed", ascending=False).reset_index(drop=True)

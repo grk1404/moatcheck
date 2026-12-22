@@ -13,7 +13,7 @@ import statistics
 from pathlib import Path
 from data_provider import get_live_prices
 
-from moatcheck.valuation import get_model_growth, calculate_intrinsic_value
+from moatcheck.valuation import get_model_growth, calculate_intrinsic_value, classify_discount_tier
 from golden_cross import CrossSignal, scan_crosses
 
 DATA_DIR = Path("data")
@@ -377,7 +377,8 @@ def _top_movers(
 
     total_value = float(movers["Value"].sum())
     net_dollar = float(movers["Dollar"].sum())
-    net_pct = (net_dollar / (total_value - net_dollar) * 100.0) if total_value > 0 else 0.0
+    denom = total_value - net_dollar
+    net_pct = (net_dollar / denom * 100.0) if denom > 0 else 0.0    
 
     summary = {
         "net_dollar": net_dollar,
@@ -563,6 +564,13 @@ def _render_top_movers(df: pd.DataFrame) -> None:
         else:
             st.caption("No losers today.")
 
+_TIER_STYLES = {
+    "BARGAIN BUY":   ("#00E676", "rgba(0, 230, 118, 0.28)", "#E8FFF3"),
+    "DEEP DISCOUNT": ("#26C6DA", "rgba(0, 188, 212, 0.28)", "#E0FAFF"),
+    "BUY ZONE":      ("#66BB6A", "rgba(76, 175, 80, 0.28)", "#EAF9EC"),
+    "MILD DISCOUNT": ("#FFCA28", "rgba(255, 193, 7, 0.28)", "#FFF8E1"),
+}
+
 def _render_bargain_buys(df: pd.DataFrame, signals: dict) -> None:
     """Scan positions for stocks trading at least 10% below their Intrinsic Value."""
     if not signals:
@@ -587,46 +595,26 @@ def _render_bargain_buys(df: pd.DataFrame, signals: dict) -> None:
         intrinsic = sig.get("intrinsic_value")
         price = float(r["Last price"])
 
-        if (
-            intrinsic is not None
-            and intrinsic == intrinsic
-            and intrinsic > 0
-            and price == price
-            and price > 0
-        ):
+        if (intrinsic is not None and intrinsic == intrinsic
+            and intrinsic > 0 and price == price and price > 0):
             pct_discount = (intrinsic - price) / intrinsic
-            discount = round(pct_discount * 100)
+            discount_pct = pct_discount * 100.0
+            tier_info = classify_discount_tier(discount_pct)
+            if tier_info is None:
+                continue
+            discount = round(discount_pct)
+            accent, bg, text_color = _TIER_STYLES.get(
+                tier_info.label,
+                ("#FFCA28", "rgba(255, 193, 7, 0.28)", "#FFF8E1"),
+            )
 
-            # Flag if trading at least 10% below Intrinsic Value
-            if discount >= 10:
-                if discount >= 50:
-                    tier = "BARGAIN BUY"
-                    accent = "#00E676"
-                    bg = "rgba(0, 230, 118, 0.28)"
-                    text_color = "#E8FFF3"
-                elif discount >= 30:
-                    tier = "DEEP DISCOUNT"
-                    accent = "#26C6DA"
-                    bg = "rgba(0, 188, 212, 0.28)"
-                    text_color = "#E0FAFF"
-                elif discount >= 15:
-                    tier = "BUY ZONE"
-                    accent = "#66BB6A"
-                    bg = "rgba(76, 175, 80, 0.28)"
-                    text_color = "#EAF9EC"
-                else:
-                    tier = "MILD DISCOUNT"
-                    accent = "#FFCA28"
-                    bg = "rgba(255, 193, 7, 0.28)"
-                    text_color = "#FFF8E1"
-
-                bargains.append({
+            bargains.append({
                     "Symbol": sym,
                     "Name": str(r.get("Description", "") or "")[:24],
                     "Price": price,
                     "Intrinsic": float(intrinsic),
                     "Discount": discount,
-                    "Tier": tier,
+                    "Tier": tier_info.label,
                     "Accent": accent,
                     "Bg": bg,
                     "Text": text_color,
@@ -642,7 +630,7 @@ def _render_bargain_buys(df: pd.DataFrame, signals: dict) -> None:
     """
     <div style="font-size: 0.98rem; line-height: 1.45; color: rgba(250, 250, 250, 0.78); margin-bottom: 0.75rem;">
         Holdings trading ≥10% below model intrinsic value. Tiers by discount below intrinsic:
-        <strong>MODERATE BUY</strong> = 10%–14% below · <strong>BUY ZONE</strong> = 15%–29% below ·
+        <strong>MILD DISCOUNT</strong> = 10%–14% below · <strong>BUY ZONE</strong> = 15%–29% below ·
         <strong>DEEP DISCOUNT</strong> = 30%–49% below · <strong>BARGAIN BUY</strong> = ≥50% below (50% Margin of Safety).
         <strong>Price</strong> = current share price · <strong>Intrinsic</strong> = estimated fair value per share.
     </div>
@@ -900,7 +888,7 @@ def _load_or_build_signals(df: pd.DataFrame) -> dict:
     cache_path = Path("data/investments_signals.json")
     if cache_path.exists():
         try:
-            return json.loads(cache_path.read_text())
+            return json.loads(cache_path.read_text(encoding="utf-8"))
         except Exception:
             pass
 
@@ -908,10 +896,10 @@ def _load_or_build_signals(df: pd.DataFrame) -> dict:
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = cache_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(sig, indent=2, default=str))
+        tmp.write_text(json.dumps(sig, indent=2, default=str), encoding="utf-8")
         tmp.replace(cache_path)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[signals] Failed to write cache: {type(e).__name__}: {e}")
     return sig
 
 def _fmt_compact(v: float | None) -> str:
@@ -1221,22 +1209,18 @@ def _hero_strip(df: pd.DataFrame) -> None:
             except (ValueError, OverflowError):
                 annualized = None
 
-    # Safely handle Fidelity CSV layout changes
-    if "Today's gain/loss dollar" in df.columns:
-        today_dollars = df["Today's gain/loss dollar"].fillna(0.0).sum()
-    elif "Today's Gain/Loss Dollar" in df.columns:
-        today_dollars = df["Today's Gain/Loss Dollar"].fillna(0.0).sum()
-    elif "Today's gain/loss $" in df.columns:
-        today_dollars = df["Today's gain/loss $"].fillna(0.0).sum()
-    else:
-        # Column is missing entirely; default to 0.0 so the UI still renders
-        today_dollars = 0.0
+    today_col = next(
+        (c for c in (
+            "Today's gain/loss dollar",
+            "Today's Gain/Loss Dollar",
+            "Today's gain/loss $",
+        ) if c in equities.columns),
+        None,)
+    
+    today_dollars = float(equities[today_col].fillna(0.0).sum()) if today_col else 0.0
 
-    today_pct = (
-        today_dollars / (total_value - today_dollars) * 100
-        if (total_value - today_dollars) > 0
-        else 0.0
-    )
+    base_value = total_value - today_dollars
+    today_pct = (today_dollars / base_value * 100.0) if base_value > 0 else 0.0
 
     # ---- Row 1: composition ----
     c1, c2, c3, c4, c5 = st.columns(5)

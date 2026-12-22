@@ -30,6 +30,31 @@ MAX_BIG5_GROWTH = 0.30
 MIN_BIG5_GROWTH = 0.02
 MAX_PE_RATIO = 25.0
 
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class DiscountTier:
+    label: str
+    accent: str
+    bg: str
+    text_color: str
+    min_pct: float
+
+DISCOUNT_TIERS: tuple[DiscountTier, ...] = (
+    DiscountTier("BARGAIN BUY", "#00E676", "rgba(0, 230, 118, 0.28)", "#E8FFF3", 50.0),
+    DiscountTier("DEEP DISCOUNT", "#26C6DA", "rgba(0, 188, 212, 0.28)", "#E0FAFF", 30.0),
+    DiscountTier("BUY ZONE", "#66BB6A", "rgba(76, 175, 80, 0.28)", "#EAF9EC", 15.0),
+    DiscountTier("MILD DISCOUNT", "#FFCA28", "rgba(255, 193, 7, 0.28)", "#FFF8E1", 10.0),
+)
+
+def classify_discount_tier(discount_pct: float | None) -> DiscountTier | None:
+    if discount_pct is None:
+        return None
+    for t in DISCOUNT_TIERS:
+        if discount_pct >= t.min_pct:
+            return t
+    return None
+
 # ============================================================
 # 1. GROWTH CALCULATION HELPERS
 # ============================================================

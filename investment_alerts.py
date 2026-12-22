@@ -26,9 +26,11 @@ import io
 import os
 import re
 import sys
-import traceback
 
-seen_tracebacks: set[tuple[str, int]] = set()
+# faulthandler.enable(file=sys.stderr, all_threads=True)
+# if hasattr(signal, "SIGBREAK"):
+#     faulthandler.register(signal.SIGBREAK, file=sys.stderr, all_threads=True)
+# seen_tracebacks: set[tuple[str, int]] = set()
 
 # Force UTF-8 encoding for Windows services so emojis don't crash the cycle
 # line_buffering/write_through: under NSSM stdout is a file, and a block-buffered wrapper
@@ -60,6 +62,7 @@ from pathlib import Path
 
 import pandas as pd
 import requests
+from moatcheck.valuation import analyze_ticker_safe, classify_discount_tier
 
 # ----------------------------------------------------------------
 # Timestamped logging — patches print() so every line gets a prefix
@@ -119,9 +122,6 @@ CONFIG = {
     "institutional_check_hours": 24,            # how often to poll EDGAR (quarterly filings, daily check)
     "institutional_cooldown_hours": 24 * 30,    # ~30 days per (period, ticker) so it doesn't repeat
 }
-
-# Path to the My Investments cache that holds intrinsic values
-SIGNALS_CACHE = Path("data/investments_signals.json")
 
 # Where we persist which alerts we've already sent
 STATE_FILE = Path("data/.alert_state.json")
@@ -399,56 +399,53 @@ def check_52w_lows(df: pd.DataFrame, threshold: float) -> list[dict]:
 # ============================================================
 # BUYING OPPORTUNITIES (BARGAIN BUYS) CHECK
 # ============================================================
-
 def check_bargain_hits(df: pd.DataFrame) -> list[dict]:
-    """Scan positions for stocks trading at least 15% below their Intrinsic Value.
-    Uses the cached signals from My Investments — no re-fetch needed."""
+    """Live check: same call as the Analyzer page. No signals file, no Streamlit cache."""
     print(f"[alerts] Starting Bargain Buy check for {len(df)} positions.")
+    hits: list[dict] = []
 
-    if not SIGNALS_CACHE.exists():
-        print(f"[alerts] No signals cache at {SIGNALS_CACHE}; skipping Bargain check.")
-        return []
-
-    try:
-        signals = json.loads(SIGNALS_CACHE.read_text())
-    except Exception as e:
-        print(f"[alerts] Could not read signals cache: {e}")
-        return []
-
-    hits = []
     for _, row in df.iterrows():
         sym = str(row["Symbol"]).strip().upper()
-        if not sym or sym not in signals:
+        if not sym:
             continue
+        try:
+            r = analyze_ticker_safe(
+                sym,
+                time_horizon="10y",
+                discount_rate=0.15,
+                mos=0.50,
+                growth_override=None,  # Model growth, the Analyzer default
+                valuation_method="model",
+                include_ml=False,
+            )
+            # print(f"[alerts] {sym} | verdict={r.verdict} | price={r.stock_price} | "
+            #     f"value={r.value_price} | mos={r.mos_price} | growth={r.growth_rate} | "
+            #     f"source={r.growth_source} | method={r.method} | error={r.error!r}"
+            # )
+            if r.error:
+                continue
 
-        sig = signals[sym] or {}
-        intrinsic = sig.get("intrinsic_value")
-        if not intrinsic or intrinsic <= 0:
-            continue
+            price = r.stock_price
+            intrinsic = r.value_price
+            if price is None or intrinsic is None or intrinsic <= 0:
+                continue
 
-        rng = _price_range(sym)
-        if rng is None:
-            continue
-        price = rng[0]
+            price_f = float(price)
+            intrinsic_f = float(intrinsic)
+            discount_frac = (intrinsic_f - price_f) / intrinsic_f
+            tier_info = classify_discount_tier(discount_frac * 100.0)
+            if tier_info is None:
+                continue
 
-        discount = (intrinsic - price) / intrinsic
-        if discount < 0.15:
-            continue
-
-        if discount >= 0.50:
-            tier = "BARGAIN BUY"
-        elif discount >= 0.30:
-            tier = "DEEP DISCOUNT"
-        else:
-            tier = "BUY ZONE"
-
-        hits.append({
-            "symbol": sym,
-            "price": price,
-            "intrinsic": intrinsic,
-            "discount": discount,
-            "tier": tier,
-        })
+            hits.append({
+                "symbol": sym,
+                "price": price_f,
+                "intrinsic": intrinsic_f,
+                "discount": discount_frac,
+                "tier": tier_info.label,
+            })
+        except Exception as e:
+            print(f"[alerts] Bargain check failed for {sym}: {type(e).__name__}: {e}")
 
     return hits
 
@@ -1095,6 +1092,9 @@ def main() -> None:
         print("[alerts] Network not ready after 180s; startup report skipped.")
 
     last_beat = 0.0
+    last_13f_check = 0.0
+    f13_backoff_until = 0.0
+
     while True:
         try:
             now = _now_ct()
@@ -1107,17 +1107,20 @@ def main() -> None:
 
             _run_with_watchdog(maybe_send_tqqq_signal, CONFIG["signal_timeout_seconds"], "Daily signal")
 
-            if time.time() - last_beat >= CONFIG["heartbeat_seconds"]:
+            now_ts = time.time()
+            if now_ts - last_beat >= CONFIG["heartbeat_seconds"]:
                 st = load_state()
                 sess = market_session(now)
                 mkt = (f"market {'OPEN' if is_market_open(now) else 'closed'} "
                        f"({sess[0]:%H:%M}-{sess[1]:%H:%M} CT)") if sess else "market closed today"
                 print(f"[alerts] heartbeat: alive, CT {now:%Y-%m-%d %H:%M}, {mkt}, "
                       f"last daily signal {st.get('_tqqq_signal_date', 'never')}")
-                last_beat = time.time()
+                last_beat = now_ts
 
-            last_13f_check = 0.0    
-            if time.time() - last_13f_check >= CONFIG["institutional_check_hours"] * 3600:
+            if (
+                now_ts >= f13_backoff_until
+                and now_ts - last_13f_check >= CONFIG["institutional_check_hours"] * 3600
+            ):
                 if wait_for_network(timeout=60):
                     def _13f_job():
                         st = load_state()
@@ -1125,12 +1128,13 @@ def main() -> None:
                         save_state(st)
                         return sent
                     _run_with_watchdog(_13f_job, 300, "13F consensus")
-                last_13f_check = time.time()
+                    last_13f_check = time.time()
+                else:
+                    f13_backoff_until = time.time() + 300
 
         except Exception as e:
             print(f"[alerts] Tick failed: {type(e).__name__}: {e}")
         time.sleep(CONFIG["tick_seconds"])
-
 
 if __name__ == "__main__":
     main()
