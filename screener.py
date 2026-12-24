@@ -35,17 +35,25 @@ from pathlib import Path
 
 from log_setup import debug_log
 
-SCREENER_CACHE = Path("data/screener_results.json")
+
+SCREENER_DIR = Path("data/screener")
+SCREENER_DIR.mkdir(parents=True, exist_ok=True)
+
+SCREENER_CACHE = SCREENER_DIR / "screener_results.json"
 SCREENER_TTL = 7 * 24 * 3600      # a successful analysis stays valid for 7 days (prices are refreshed every run)
 ERROR_TTL = 3 * 24 * 3600         # a hard failure (no SEC filings / bad data) is re-tried after 3 days
 CACHE_VERSION = 4                 # bump when scoring/valuation logic changes; older rows are recomputed
 SAVE_EVERY = 50                   # write progress to disk every N finished tickers
-UNIVERSE_CACHE = Path("data/screener_universe_v2.csv")      # v2: includes NASDAQ + quote type
-_OLD_UNIVERSE_CACHE = Path("data/screener_universe_cache.csv")
+UNIVERSE_CACHE = SCREENER_DIR / "screener_universe_v2.csv"      # v2: includes NASDAQ + quote type
+_OLD_UNIVERSE_CACHE = SCREENER_DIR / "screener_universe_cache.csv"
 UNIVERSE_CACHE_TTL = timedelta(days=7)
 UNIVERSE_WORKERS = 4
 UNIVERSE_MAX_BLANK = 0.10                      # more than this share of empty rows = incomplete list
 UNIVERSE_RETRY_AFTER = timedelta(hours=1)      # how soon an incomplete list may be re-fetched
+_INVALID_TICKERS = {"", "NAN", "NONE", "NULL", "NA", "N/A"}
+SKIPPED_CACHE = SCREENER_DIR / "skipped_tickers.json"
+SKIPPED_TTL = SCREENER_TTL  # 7 days
+
 
 # Load the ML model (if it exists)
 ML_MODEL_PATH = Path("data/moat_ml_model.pkl")
@@ -56,8 +64,67 @@ if ML_MODEL_PATH.exists():
     except Exception as e:
         print(f"⚠️ Could not load ML model: {e}")
 
+from collections import deque
+import math
 
-DROPPED_CACHE = Path("data/dropped_tickers.csv")
+
+def _load_skipped_cache() -> dict[str, dict]:
+    if not SKIPPED_CACHE.exists():
+        return {}
+    try:
+        data = json.loads(SKIPPED_CACHE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        now = time.time()
+        return {
+            safe_ticker(k): v
+            for k, v in data.items()
+            if isinstance(v, dict) and safe_ticker(k) and (now - v.get("at", 0) < SKIPPED_TTL)
+        }
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+def _save_skipped_cache(skipped: dict[str, dict]) -> None:
+    SKIPPED_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SKIPPED_CACHE.with_suffix(f".{os.getpid()}.tmp")
+    with _CACHE_LOCK:
+        tmp.write_text(json.dumps(dict(skipped)), encoding="utf-8")
+        tmp.replace(SKIPPED_CACHE)
+
+def safe_strip(val) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, float) and math.isnan(val):
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    return str(val).strip()
+
+def safe_ticker(val) -> str:
+    sym = safe_strip(val).upper()
+    return "" if sym in _INVALID_TICKERS else sym
+
+def interleave_universe(tickers: list[str], bands: int = 3) -> list[str]:
+    """Round-robin across head/middle/end slices so tail tickers (e.g. Z*) aren't starved."""
+    clean = [str(t).strip().upper() for t in tickers if str(t).strip()]
+    if len(clean) <= bands or bands <= 1:
+        return clean
+    step = (len(clean) + bands - 1) // bands
+    queues = [deque(clean[i:i + step]) for i in range(0, len(clean), step)]
+    out: list[str] = []
+    while any(queues):
+        for q in queues:
+            if q:
+                out.append(q.popleft())
+    return out
+
+
+def iter_chunks(tickers: list[str], chunk_size: int = 300, stratified: bool = True):
+    ordered = interleave_universe(tickers) if stratified else list(tickers)
+    for i in range(0, len(ordered), max(1, chunk_size)):
+        yield i // max(1, chunk_size) + 1, ordered[i:i + chunk_size]
+
+DROPPED_CACHE = SCREENER_DIR / "dropped_tickers.csv"
 def _log_dropped(ticker: str, company: str, reason: str) -> None:
     """Append a dropped ticker to the CSV for auditing."""
     try:
@@ -111,6 +178,9 @@ _NON_OPERATING_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PREFERRED_RE = re.compile(r"-P[A-Z0-9]*$")
+_UNIT_WARRANT_RIGHT_RE = re.compile(r"^[A-Z]{4}[WRU]$")
+
 def _skip_non_operating(
     ticker: str,
     company: str = "",
@@ -124,6 +194,10 @@ def _skip_non_operating(
     # 1. Indian tickers are always kept (if they made it this far)
     if t.endswith((".NS", ".BO")) or t in _WARRANT_UNIT_ALLOWLIST:
         return False
+
+    # 1b. Drop preferred shares (e.g. NEE-PN, WRB-PF) and 5-letter warrants/rights/units (e.g. AENTW)
+    if _PREFERRED_RE.search(t) or _UNIT_WARRANT_RIGHT_RE.match(t):
+        return True
     
     # 2.Drop  Explicitly tagged ADRs
     if exclude_adr and "ADR" in qt:
@@ -206,22 +280,23 @@ def _seed_rows() -> dict[str, dict]:
         if not path.exists():
             continue
         try:
-            df = pd.read_csv(path)
+            df = pd.read_csv(path, dtype={"ticker": str}, keep_default_na=False)
         except Exception:
             continue
         if "quote_type" not in df.columns:
             df["quote_type"] = ""
         for r in df.to_dict(orient="records"):
             ok = (r.get("market_cap") or 0) > 0 or str(r.get("exchange") or "").strip()
-            if ok and r.get("ticker") not in seed:
-                seed[r["ticker"]] = {k: ("" if pd.isna(v) else v) for k, v in r.items()}
+            sym = safe_ticker(r.get("ticker"))
+            if ok and sym and sym not in seed:
+                seed[sym] = {k: ("" if pd.isna(v) else v) for k, v in r.items()}
     return seed
 
 def _build_universe_cache(force: bool = False) -> pd.DataFrame:
     """Build or refresh the screener universe (sector, exchange, market cap, quote type)."""
     if not force and UNIVERSE_CACHE.exists():
         age = datetime.now() - datetime.fromtimestamp(UNIVERSE_CACHE.stat().st_mtime)
-        cached = pd.read_csv(UNIVERSE_CACHE)
+        cached = pd.read_csv(UNIVERSE_CACHE, dtype={"ticker": str}, keep_default_na=False)
         blank = _blank_share(cached)
         incomplete = blank > UNIVERSE_MAX_BLANK and age > UNIVERSE_RETRY_AFTER
         if age < UNIVERSE_CACHE_TTL and not incomplete:
@@ -281,7 +356,13 @@ def _load_screener_cache() -> dict[str, dict]:
         return {}
     try:
         data = json.loads(SCREENER_CACHE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        return {
+            safe_ticker(k): v
+            for k, v in data.items()
+            if isinstance(v, dict) and safe_ticker(k)
+        }
     except (json.JSONDecodeError, OSError):
         return {}
 
@@ -494,7 +575,7 @@ def load_stock_universe(exclude_adr: bool = True) -> pd.DataFrame:
         df["exchange"]
         .fillna("")
         .astype(str)
-        .map(lambda x: EXCHANGE_DISPLAY.get(x.strip().upper(), x.strip()))
+        .map(lambda x: EXCHANGE_DISPLAY.get(safe_strip(x).upper(), safe_strip(x)))
     )
     
     valid_indices = []
@@ -585,6 +666,26 @@ def verdict_price(current: float | None, mos: float | None, value: float | None)
         return "WATCH"
     return "AVOID"
 
+def _is_transient_err(exc: Exception | str | None, *, explicit: bool = False) -> bool:
+    if explicit:
+        return True
+    if exc is None:
+        return False
+    if isinstance(exc, TimeoutError):
+        return True
+    name = type(exc).__name__.lower() if not isinstance(exc, str) else ""
+    msg = (exc if isinstance(exc, str) else str(exc)).lower()
+    return (
+        "ratelimit" in name
+        or "429" in msg
+        or "too many requests" in msg
+        or "rate limit" in msg
+        or "throttl" in msg
+        or "timed out" in msg
+        or "timeout" in msg
+        or "503" in msg
+        or "service unavailable" in msg
+    )
 
 def _error_row(ticker: str, err: Exception, transient: bool) -> ScreenerRow:
     """ Row for a failed analysis, with whatever basic Yahoo info is available.
@@ -650,22 +751,32 @@ def analyze_ticker(
             transient=True,
         )
 
-    # 2b. Missing price — Yahoo metadata failed (throttle / empty .info).
-    # analyze_ticker_safe computes a score from EDGAR and returns transient=False,
-    # so the row would otherwise fall through to branch 5 and be cached with
-    # stock_price=None / pe_ratio=None.
+    # 2b. Missing price — Yahoo metadata failed (throttle / empty .info). analyze_ticker_safe computes a score from EDGAR and returns transient=False,
+    # so the row would otherwise fall through to branch 5 and be cached with stock_price=None / pe_ratio=None.
     if res.stock_price is None:
-        debug_log.warning("RETRY_MISSING_PRICE ticker=%s score=%s pe=%s ml_score=%s px=%s mos=%s val=%s ex=%r verdict=%r transient=%s err=%r", ticker, 
-                          getattr(res, "score", None), getattr(res, "pe_ratio", None), getattr(res, "ml_score", None), getattr(res, "stock_price", None), 
-                          getattr(res, "mos_price", None), getattr(res, "value_price", None), getattr(res, "exchange", None), getattr(res, "verdict", None), 
-                          getattr(res, "transient", None), getattr(res, "error", None))
+        res_transient = bool(getattr(res, "transient", False))
+        res_err = str(getattr(res, "error", "") or "")
+        is_throttle = _is_transient_err(res_err, explicit=res_transient)
+        err_msg = (
+            ("missing price (Yahoo throttle?)" if _is_transient_err(getattr(res, "error", ""), explicit=bool(getattr(res, "transient", False))) else (str(getattr(res, "error", "") or "") or "missing price (no quote/statements)"))
+            if is_throttle
+            else (res_err or "missing price (no quote/statements)")
+        )
+        debug_log.warning(
+            "RETRY_MISSING_PRICE ticker=%s score=%s pe=%s ml_score=%s px=%s mos=%s val=%s ex=%r verdict=%r transient=%s is_throttle=%s err=%r",
+            ticker,
+            getattr(res, "score", None), getattr(res, "pe_ratio", None), getattr(res, "ml_score", None),
+            getattr(res, "stock_price", None), getattr(res, "mos_price", None), getattr(res, "value_price", None),
+            getattr(res, "exchange", None), getattr(res, "verdict", None), res_transient, is_throttle, err_msg,
+        )
         return ScreenerRow(
             company=ticker, ticker=ticker,
             score=None, stock_price=None, value_price=None, mos_price=None,
-            verdict="Retry",
-            error="missing price (Yahoo throttle?)",
-            transient=True,
+            verdict="Retry" if is_throttle else "Error",
+            error=err_msg,
+            transient=is_throttle,
         )
+    
     # 3. ML score via the 14-feature model ---
     ml_score = None
     try:
@@ -890,6 +1001,8 @@ def deep_analyze_batch(
 
     now = time.time()
     cache = {k: v for k, v in _load_screener_cache().items() if _cache_entry_valid(v, now)}   # drops stale/old-format rows
+    skipped_cache = _load_skipped_cache()
+    new_skipped = dict(skipped_cache)
 
     to_run: list[str] = []
     from_cache: list[ScreenerRow] = []
@@ -900,6 +1013,8 @@ def deep_analyze_batch(
             if row.big5_values:                      # re-score under the CURRENT thresholds
                 row.score = score_from_values(row.big5_values, thresholds, time_horizon=time_horizon)
             from_cache.append(row)
+        elif t in skipped_cache:
+            continue  # already evaluated recently (IFRS or score < MIN_SCREENER_SCORE)
         else:
             to_run.append(t)
 
@@ -932,10 +1047,14 @@ def deep_analyze_batch(
     _last_csv_flush = 0.0
     def _store(row: ScreenerRow) -> None:
         nonlocal since_save, _last_csv_flush
+        sym = safe_ticker(row.ticker)
+        if not sym:
+            debug_log.warning("CACHE_SKIP invalid ticker=%r verdict=%s", row.ticker, row.verdict)
+            return
         if row.transient:
-            debug_log.info("CACHE_SKIP ticker=%s reason=transient verdict=%s err=%r", row.ticker, row.verdict, (row.error or "")[:120])
+            debug_log.info("CACHE_SKIP ticker=%s reason=transient verdict=%s err=%r", sym, row.verdict, (row.error or "")[:120])
             return                       # never cache a hiccup
-        new_cache[row.ticker] = {"cached_at": time.time(), "v": CACHE_VERSION, "row": _row_to_dict(row)}
+        new_cache[sym] = {"cached_at": time.time(), "v": CACHE_VERSION, "row": _row_to_dict(row)}
         since_save += 1
         if since_save >= SAVE_EVERY:
             _save_screener_cache(new_cache)
@@ -1018,6 +1137,9 @@ def deep_analyze_batch(
                     if row is not None:
                         _record(row, out, label)
                     else:
+                        sym = safe_ticker(t)
+                        if sym:
+                            new_skipped[sym] = {"at": time.time(), "reason": "filtered_or_low_score"}
                         processed_count += 1
                         if processed_count % 5 == 0 or processed_count == total:
                             progress_bar.progress(min(1, processed_count / total))
@@ -1050,15 +1172,19 @@ def deep_analyze_batch(
                     try:
                         chunk_rows = fut.result(timeout=300)
                     except Exception as e:
-                        debug_log.error("PROC_CHUNK_ERR chunk_size=%d err=%r", len(c), e)
+                        is_transient = _is_transient_err(e)
+                        debug_log.error("PROC_CHUNK_ERR chunk_size=%d transient=%s err=%r", len(c), is_transient, e)
                         for t in c:
-                            _record(_error_row(t, e, transient=True), out, label)
+                            _record(_error_row(t, e, transient=is_transient), out, label)
                         continue
 
                     for row in chunk_rows:
                         if row is not None:
                             _record(row, out, label)
                         else:
+                            sym = safe_ticker(t)
+                            if sym:
+                                new_skipped[sym] = {"at": time.time(), "reason": "filtered_or_low_score"}
                             processed_count += 1
                             if processed_count % 5 == 0 or processed_count == total:
                                 progress_bar.progress(min(1, processed_count / total))
@@ -1096,37 +1222,74 @@ def deep_analyze_batch(
         if len(batch) >= PROCESS_MIN_BATCH:
             try:
                 _run_processes(batch, workers, label, out)
-                return _hydrate_missing_prices(out)
-            except Exception as e:           # pool could not start or broke: finish with threads
-                st.caption(f"ℹ️ Process pool unavailable ({type(e).__name__}); continuing with threads.")
+                has_transient = any(getattr(r, "transient", False) for r in out)
+                return out if has_transient else _hydrate_missing_prices(out)
+            except Exception as e:  # pool could not start or broke: finish with threads
+                debug_log.info("PROCESS_POOL_FALLBACK label=%s err=%s", label, e)
+                st.caption(f"Process pool unavailable ({type(e).__name__}: {e}); continuing with threads.")
+                out.clear()
         done = {r.ticker for r in out}
         _run_threads([t for t in batch if t not in done], workers, label, out)
-        return _hydrate_missing_prices(out)
+        has_transient = any(getattr(r, "transient", False) for r in out)
+        return out if has_transient else _hydrate_missing_prices(out)
 
     try:
         processed_count = 0
-        first = _run_pass(to_run, max_workers, "Analyzing")
-        debug_log.info("BATCH_PASS done=%d total=%d transient=%d error=%d missing_price=%d",len(first), total,sum(1 for r in first if r.transient),sum(1 for r in first if r.error and not r.transient),sum(1 for r in first if r.stock_price is None and not r.transient and not r.error),)
-        retry = [r.ticker for r in first if r.transient]
+        chunk_size = 150
+        pause_sec = 45.0
+        max_429_rate = 0.15
+        safe_workers = max(1, min(int(max_workers or 3), 4))
 
-        # If most of the batch is transient, we're throttled — retrying now just
-        # extends the window. Leave them uncached for the next run.
+        chunks = list(iter_stratified_chunks(to_run, chunk_size=chunk_size, bands=3, stratified=True))
+        first = []
+        throttled_abort = False
+
+        for c_idx, batch in chunks:
+            c_label = f"Analyzing ({c_idx}/{len(chunks)})"
+            c_rows = _run_pass(batch, safe_workers, c_label) or []
+            first.extend(c_rows)
+
+            c_transient = sum(1 for r in c_rows if getattr(r, "transient", False))
+            _save_screener_cache(new_cache)
+
+            debug_log.info(
+                "UI_CHUNK_DONE chunk=%d/%d size=%d done=%d transient=%d",
+                c_idx, len(chunks), len(batch), len(c_rows), c_transient,
+            )
+
+            if should_trip_circuit_breaker(c_transient, len(batch), max_rate=max_429_rate):
+                throttled_abort = True
+                debug_log.warning(
+                    "UI_CIRCUIT_BREAKER chunk=%d/%d transient=%d/%d",
+                    c_idx, len(chunks), c_transient, len(batch),
+                )
+                break
+
+            if c_idx < len(chunks) and pause_sec > 0:
+                status_text.text(f"Cooling down {int(pause_sec)}s after chunk {c_idx}/{len(chunks)}...")
+                time.sleep(pause_sec)
+
+        debug_log.info(
+            "BATCH_PASS done=%d total=%d transient=%d error=%d missing_price=%d aborted=%s",
+            len(first), total,
+            sum(1 for r in first if r.transient),
+            sum(1 for r in first if r.error and not r.transient),
+            sum(1 for r in first if r.stock_price is None and not r.transient and not r.error),
+            throttled_abort,
+        )
+
+        retry = [] if throttled_abort else [r.ticker for r in first if r.transient]
         if retry and len(retry) > 0.5 * len(first):
             debug_log.warning("RETRY_SKIPPED transient=%d/%d (looks like throttling)", len(retry), len(first))
             retry = []
 
         if retry:
-            MAX_RETRY_TICKERS = 50          # cap per-run retry storm; remainder stays uncached for next run
+            MAX_RETRY_TICKERS = 30
             retry_batch = retry[:MAX_RETRY_TICKERS]
             if len(retry) > MAX_RETRY_TICKERS:
-                debug_log.warning("RETRY_CAPPED total_transient=%d capped_to=%d", len(retry), MAX_RETRY_TICKERS)
-
-            status_text.text(f"Retrying up to {len(retry_batch)} transient tickers (1 pass max)...")
-            time.sleep(5)
-            results[:] = [r for r in results if not r.transient]
-            processed_count = _good_count()          # continue from pass-1 good count
-            total = _good_count() + len(retry_batch) # = number of rows we expect at the end
-
+                debug_log.info("RETRY_CAPPED total_transient=%d cap=%d", len(retry), MAX_RETRY_TICKERS)
+            processed_count = _good_count()
+            total = _good_count() + len(retry_batch)
             retry_out = _run_pass(retry_batch, max(2, min(4, max_workers // 5)), "Retrying")
             transient_after = sum(1 for r in retry_out if r.transient)
             debug_log.info(
@@ -1137,6 +1300,7 @@ def deep_analyze_batch(
             _show_live()
     finally:
         _save_screener_cache(new_cache)      # keep progress even if the run is interrupted
+        _save_skipped_cache(new_skipped)
 
     progress_bar.empty()
     status_text.empty()
@@ -1165,8 +1329,8 @@ def rows_to_dataframe(rows):                    # kept so older callers do not b
 
 
 # ==================== SAVED RESULTS (CSV in the data folder) ====================
-RESULTS_CSV = Path("data/screener_results_latest.csv")
-RESULTS_META = Path("data/screener_results_latest.json")
+RESULTS_CSV = SCREENER_DIR / "screener_results_latest.csv"
+RESULTS_META = SCREENER_DIR / "screener_results_latest.json"
 RESULTS_STALE_DAYS = 7
 
 # Session key -> default (in percent). Same keys the page has always used.
@@ -1209,7 +1373,7 @@ def rows_to_frame(rows: list[ScreenerRow]) -> pd.DataFrame:
         "error": r.error or "",
         "growth_info": r.growth_info or "",
         "ml_score": r.ml_score if r.ml_score is not None else None,
-    } for r in rows]
+    } for r in rows if safe_ticker(r.ticker)]
     return pd.DataFrame(recs, columns=_FRAME_COLS)
 
 
@@ -1259,8 +1423,7 @@ def load_saved_results() -> tuple[list[ScreenerRow], dict] | None:
     if not RESULTS_CSV.exists():
         return None
     try:
-        df = pd.read_csv(
-            RESULTS_CSV, keep_default_na=False, na_values=[""],
+        df = pd.read_csv(RESULTS_CSV, keep_default_na=False, na_values=[""],
             dtype={c: str for c in ("ticker", "company", "verdict", "sector", "industry", "exchange", "error")},
         )
         rows = frame_to_rows(df)
@@ -1784,3 +1947,103 @@ def render_stock_screener() -> None:
                 "after that, runs reuse the cached analysis and finish in a few minutes at most.")
         return
     _render_results(rows, meta, ss.get("screener_source", "saved"))
+
+# --- UI_CHUNKED_RUNNER_V1 START ---
+from collections import deque as _deque
+
+def interleave_universe(tickers, bands: int = 3):
+    """Round-robin across head/middle/end slices so tail tickers (e.g. Z*) are not starved."""
+    clean = []
+    seen = set()
+    for t in tickers or []:
+        sym = str(t).strip().upper()
+        if sym and sym not in seen:
+            seen.add(sym)
+            clean.append(sym)
+    if len(clean) <= bands or bands <= 1:
+        return clean
+    step = (len(clean) + bands - 1) // bands
+    queues = [_deque(clean[i:i + step]) for i in range(0, len(clean), step)]
+    ordered = []
+    while any(queues):
+        for q in queues:
+            if q:
+                ordered.append(q.popleft())
+    return ordered
+
+def iter_stratified_chunks(tickers, chunk_size: int = 300, bands: int = 3, stratified: bool = True):
+    size = max(1, int(chunk_size))
+    seq = interleave_universe(tickers, bands=bands) if stratified else list(tickers)
+    for i in range(0, len(seq), size):
+        yield (i // size) + 1, seq[i:i + size]
+
+def should_trip_circuit_breaker(transient_count: int, chunk_len: int, max_rate: float = 0.15, floor: int = 15) -> bool:
+    if chunk_len <= 0:
+        return False
+    return transient_count > max(floor, int(max_rate * chunk_len))
+
+def run_ui_chunked_sweep(
+    tickers,
+    run_pass_fn,
+    save_cache_fn,
+    hydrate_fn=None,
+    refresh_prices_fn=None,
+    on_progress=None,
+    workers: int = 3,
+    chunk_size: int = 300,
+    pause_sec: float = 20.0,
+    max_429_rate: float = 0.15,
+    stratified: bool = True,
+):
+    """Mimic CLI paced chunking in the UI with per-chunk persistence, circuit breaker, and gated refresh."""
+    chunks = list(iter_stratified_chunks(tickers, chunk_size=chunk_size, bands=3, stratified=stratified))
+    safe_workers = max(1, min(int(workers or 3), 4))
+    all_rows = []
+    throttled_abort = False
+    total_transient = 0
+    last_idx = 0
+
+    for idx, batch in chunks:
+        last_idx = idx
+        label = f"Chunk {idx}/{len(chunks)}"
+        rows = run_pass_fn(batch, safe_workers, label) or []
+        chunk_transient = sum(
+            1 for r in rows
+            if getattr(r, "transient", False)
+            or "throttle" in str(getattr(r, "error", "") or "").lower()
+            or "429" in str(getattr(r, "error", "") or "").lower()
+        )
+        total_transient += chunk_transient
+
+        if hydrate_fn is not None and chunk_transient == 0:
+            rows = hydrate_fn(rows)
+
+        all_rows.extend(rows)
+        if save_cache_fn is not None:
+            save_cache_fn(rows)
+        if on_progress is not None:
+            on_progress(idx, len(chunks), len(all_rows), chunk_transient, False)
+
+        if should_trip_circuit_breaker(chunk_transient, len(batch), max_rate=max_429_rate):
+            throttled_abort = True
+            if on_progress is not None:
+                on_progress(idx, len(chunks), len(all_rows), chunk_transient, True)
+            break
+
+        if idx < len(chunks) and pause_sec > 0:
+            time.sleep(pause_sec)
+
+    refreshed = False
+    if refresh_prices_fn is not None and not throttled_abort and total_transient == 0:
+        refresh_prices_fn(all_rows)
+        refreshed = True
+
+    return {
+        "rows": all_rows,
+        "chunks_completed": last_idx,
+        "chunks_total": len(chunks),
+        "total_transient": total_transient,
+        "throttled_abort": throttled_abort,
+        "refreshed_prices": refreshed,
+    }
+# --- UI_CHUNKED_RUNNER_V1 END ---

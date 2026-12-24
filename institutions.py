@@ -4,8 +4,12 @@ import streamlit as st
 import pandas as pd
 from edgar import Company, set_identity
 import warnings
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 
 warnings.filterwarnings("ignore")
+
+import numpy as np
+import pandas as pd
 
 # SEC requires a User-Agent identifying you
 set_identity("MoatCheck Research your-email@example.com")
@@ -29,6 +33,439 @@ FAMOUS_FUNDS = {
     "Tiger Global": "0001167483",
     "Appaloosa (Tepper)": "0001656456",
 }
+
+PASSIVE_FUND_PATTERNS = (
+    "VANGUARD",
+    "BLACKROCK",
+    "STATE STREET",
+    "ISHARES",
+    "DIREXION",
+)
+
+def filter_active_13f(df: pd.DataFrame, latest_period: str) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    out = df.copy()
+    out = out[out["period_of_report"] == latest_period]
+    fund_u = out["fund"].astype(str).str.upper()
+    out = out[~fund_u.str.contains("|".join(PASSIVE_FUND_PATTERNS), regex=True, na=False)]
+    out = out.sort_values("filing_date").drop_duplicates(
+        subset=["fund", "period_of_report", "ticker"], keep="last"
+    )
+    return out
+
+def build_13f_signals(
+    filings: pd.DataFrame,
+    latest_period: str,
+    portfolio_tickers: set[str],
+    min_active_funds: int = 3,
+) -> pd.DataFrame:
+    """
+    Expected columns:
+      ticker, fund, period_of_report, filing_date, value_usd, qoq_chg_pct
+    """
+    active = filter_active_13f(filings, latest_period)
+    if active.empty:
+        return pd.DataFrame()
+
+    # Keep buyers / increasers only for consensus-buy scoring
+    buyers = active[active["qoq_chg_pct"] > 0.05].copy()
+    if buyers.empty:
+        return pd.DataFrame()
+
+    grouped = (
+        buyers.groupby("ticker", as_index=False)
+        .agg(
+            active_funds=("fund", "nunique"),
+            signal_date=("filing_date", "max"),  # PIT availability date
+            total_value_usd=("value_usd", "sum"),
+            median_qoq_pct=("qoq_chg_pct", "median"),
+            funds_list=("fund", lambda s: ", ".join(sorted(set(s)))),
+        )
+    )
+
+    grouped["in_portfolio"] = grouped["ticker"].isin(portfolio_tickers)
+    grouped["signal"] = np.where(
+        (grouped["active_funds"] >= min_active_funds) & (grouped["median_qoq_pct"] >= 0.15),
+        np.where(grouped["in_portfolio"], "ACT_ADD", "ACT_CANDIDATE"),
+        np.where(grouped["active_funds"] >= 2, "WATCH", "IGNORE"),
+    )
+    return grouped.sort_values(["active_funds", "median_qoq_pct"], ascending=False)
+
+def backtest_13f_signals(
+    signals: pd.DataFrame,
+    prices: pd.DataFrame,
+    benchmark: pd.Series,
+    horizons_days: tuple[int, ...] = (21, 63, 126),
+) -> pd.DataFrame:
+    """
+    prices: DataFrame indexed by trading date, columns = ticker (close/adj close)
+    benchmark: Series indexed by trading date (e.g., SPY or equal-weight universe)
+    """
+    rows = []
+    idx = prices.index
+    for _, r in signals.iterrows():
+        t = r["ticker"]
+        if t not in prices.columns:
+            continue
+        # Entry at first trading session strictly AFTER filing_date (no lookahead)
+        entry_candidates = idx[idx > pd.Timestamp(r["signal_date"])]
+        if len(entry_candidates) == 0:
+            continue
+        entry_dt = entry_candidates[0]
+        entry_pos = idx.get_loc(entry_dt)
+        entry_px = prices.iloc[entry_pos][t]
+        bench_entry = benchmark.iloc[entry_pos]
+        if pd.isna(entry_px) or entry_px <= 0 or pd.isna(bench_entry) or bench_entry <= 0:
+            continue
+
+        rec = {
+            "ticker": t,
+            "signal": r["signal"],
+            "active_funds": r["active_funds"],
+            "signal_date": r["signal_date"],
+            "entry_date": entry_dt,
+        }
+        for h in horizons_days:
+            if entry_pos + h < len(idx):
+                exit_px = prices.iloc[entry_pos + h][t]
+                bench_exit = benchmark.iloc[entry_pos + h]
+                ret = (exit_px / entry_px) - 1.0
+                b_ret = (bench_exit / bench_entry) - 1.0
+                rec[f"ret_{h}d"] = ret
+                rec[f"alpha_{h}d"] = ret - b_ret
+        rows.append(rec)
+    return pd.DataFrame(rows)
+
+def score_consensus_buys(
+    consensus_df: pd.DataFrame,
+    portfolio_tickers: set[str] | list[str] | tuple[str, ...] | None = None,
+    min_funds_action: int = 3,
+    min_value_action: float = 100_000_000.0,
+) -> pd.DataFrame:
+    """Add Action_Signal, Alert_Flag, and Action_Reason for UI + investment_alerts.py."""
+    if consensus_df is None or consensus_df.empty:
+        return pd.DataFrame()
+
+    df = consensus_df.copy()
+    held = {str(t).strip().upper().replace(".", "-") for t in (portfolio_tickers or []) if str(t).strip()}
+
+    signals: list[str] = []
+    flags: list[str] = []
+    reasons: list[str] = []
+
+    for _, row in df.iterrows():
+        sym = _clean_str(row.get("Ticker")).upper().replace(".", "-")
+        funds = int(_clean_float(row.get("Funds_Buying"), 0))
+        val = _clean_float(row.get("Total_Value_Bought", row.get("Value")), 0.0)
+        in_port = sym in held
+
+        if funds >= min_funds_action and (val >= min_value_action or in_port):
+            sig, badge = "ACT", "🟢 ACT"
+        elif funds >= 2 or in_port or val >= min_value_action:
+            sig, badge = "WATCH", "🟡 WATCH"
+        else:
+            sig, badge = "LOW", "⚪ INFO"
+
+        parts: list[str] = []
+        if funds > 0:
+            parts.append(f"{funds} funds")
+        if val > 0:
+            parts.append(f"${val/1e9:.2f}B" if val >= 1e9 else f"${val/1e6:.1f}M")
+        if in_port:
+            parts.append("held")
+
+        signals.append(sig)
+        flags.append(badge)
+        reasons.append(" · ".join(parts) if parts else "13F consensus")
+
+    df["Action_Signal"] = signals
+    df["Signal"] = flags
+    df["Action_Reason"] = reasons
+    return df
+
+
+def score_insider_activity(
+    df_form4: pd.DataFrame,
+    portfolio_tickers: set[str] | list[str] | tuple[str, ...] | None = None,
+    min_value_action: float = 1_000_000.0,
+) -> pd.DataFrame:
+    """Score Form 4 rows for UI highlighting and investment_alerts.py dispatch."""
+    if df_form4 is None or df_form4.empty:
+        return pd.DataFrame()
+
+    df = df_form4.copy()
+    held = {str(t).strip().upper().replace(".", "-") for t in (portfolio_tickers or []) if str(t).strip()}
+
+    signals: list[str] = []
+    flags: list[str] = []
+    reasons: list[str] = []
+
+    for _, row in df.iterrows():
+        sym = _clean_str(row.get("Ticker")).upper().replace(".", "-")
+        action = _clean_str(row.get("Action")).lower()
+        val = _clean_float(row.get("Value_USD", row.get("Total_Value_USD")), 0.0)
+        
+        if "Plans_10b5_1" in row and "Trades" in row:
+          n_trades = int(_clean_float(row.get("Trades"), 0))
+          n_plans = int(_clean_float(row.get("Plans_10b5_1"), 0))
+          is_10b5_1 = n_trades > 0 and n_plans >= n_trades
+        else:
+          is_10b5_1 = _clean_str(row.get("Plan_10b5_1")).lower() == "yes"
+        
+        in_port = sym in held
+
+        if action == "buy" and not is_10b5_1 and (val >= min_value_action or in_port):
+            sig, badge = "ACT", "🟢 BUY - Alert Action need"
+        elif action == "buy" and is_10b5_1 and in_port:
+            sig, badge = "WATCH", "🟡 10b5-1 BUY"
+        elif action == "sell" and not is_10b5_1 and val >= min_value_action * 5 and in_port:
+            sig, badge = "WATCH", "🟠 SELL - Alert Review"
+        elif action == "buy":
+            sig, badge = "WATCH", "🟡 BUY"
+        else:
+            sig, badge = "LOW", "⚪ SELL"
+
+        tag = "10b5-1" if is_10b5_1 else "ad-hoc"
+        held_tag = " · held" if in_port else ""
+        amt = f"${val/1e6:.2f}M" if val >= 1e6 else f"${val:,.0f}"
+        signals.append(sig)
+        flags.append(badge)
+        reasons.append(f"{row.get('Action', '')} {amt} ({tag}){held_tag}".strip())
+
+    df["Action_Signal"] = signals
+    df["Signal"] = flags
+    df["Action_Reason"] = reasons
+    return df
+
+def compute_13f_net_flow(
+    df: pd.DataFrame,
+    latest_period: str,
+    portfolio_tickers: set[str] | None = None,
+    passive_patterns: tuple[str, ...] = PASSIVE_FUND_PATTERNS,
+) -> pd.DataFrame:
+    """Compute period-locked active-fund 13F net flow (share-adjusted USD + breadth)."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    portfolio_tickers = portfolio_tickers or set()
+    cur = df[df["period_of_report"] == latest_period].copy()
+    if cur.empty:
+        return pd.DataFrame()
+
+    fund_u = cur["fund"].astype(str).str.upper()
+    cur = cur[~fund_u.str.contains("|".join(passive_patterns), regex=True, na=False)]
+    cur = cur.sort_values("filing_date").drop_duplicates(
+        subset=["fund", "period_of_report", "ticker"], keep="last"
+    )
+    if cur.empty:
+        return pd.DataFrame()
+
+    shares = pd.to_numeric(cur["shares"], errors="coerce").fillna(0.0)
+    prev_shares = pd.to_numeric(cur["prev_shares"], errors="coerce").fillna(0.0)
+    val = pd.to_numeric(cur["value_usd"], errors="coerce").fillna(0.0)
+    prev_val = pd.to_numeric(cur["prev_value_usd"], errors="coerce").fillna(0.0)
+
+    ref_px = np.where(
+        prev_shares > 0,
+        prev_val / prev_shares,
+        np.where(shares > 0, val / shares, 0.0),
+    )
+    delta_shares = shares - prev_shares
+    cur["flow_usd"] = delta_shares * ref_px
+    cur["abs_flow_usd"] = cur["flow_usd"].abs()
+    cur["dir"] = np.where(
+        delta_shares > 0, "ADD", np.where(delta_shares < 0, "TRIM", "FLAT")
+    )
+
+    grouped = (
+        cur.groupby("ticker", as_index=False)
+        .agg(
+            signal_date=("filing_date", "max"),
+            funds_active=("fund", "nunique"),
+            funds_add=("dir", lambda s: int((s == "ADD").sum())),
+            funds_trim=("dir", lambda s: int((s == "TRIM").sum())),
+            net_flow_usd=("flow_usd", "sum"),
+            gross_flow_usd=("abs_flow_usd", "sum"),
+            buyers=("fund", lambda s: ", ".join(sorted(set(s[cur.loc[s.index, "dir"] == "ADD"])))),
+            trimmers=("fund", lambda s: ", ".join(sorted(set(s[cur.loc[s.index, "dir"] == "TRIM"])))),
+        )
+    )
+
+    grouped["net_breadth"] = grouped["funds_add"] - grouped["funds_trim"]
+    grouped["flow_ratio"] = np.where(
+        grouped["gross_flow_usd"] > 0,
+        grouped["net_flow_usd"] / grouped["gross_flow_usd"],
+        0.0,
+    )
+    grouped["in_portfolio"] = grouped["ticker"].isin(portfolio_tickers)
+
+    conditions = [
+        (grouped["funds_add"] >= 3) & (grouped["net_breadth"] >= 2) & (grouped["flow_ratio"] >= 0.35),
+        (grouped["funds_trim"] >= 3) & (grouped["net_breadth"] <= -2) & (grouped["flow_ratio"] <= -0.35),
+    ]
+    choices = [
+        np.where(grouped["in_portfolio"], "13F_FLOW_ADD", "13F_FLOW_IN"),
+        "13F_FLOW_OUT",
+    ]
+    grouped["Flow_Signal"] = np.select(conditions, choices, default="NEUTRAL")
+
+    return grouped.sort_values(["net_breadth", "net_flow_usd"], ascending=False)
+
+
+def compute_insider_net_flow(
+    df_form4: pd.DataFrame,
+    portfolio_tickers: set[str] | list[str] | tuple[str, ...] | None = None,
+    min_buyers_cluster: int = 2,
+    min_outflow_usd: float = 5_000_000.0,
+) -> pd.DataFrame:
+    """Compute per-ticker Form 4 net flow, ad-hoc buyer breadth, and flow signals."""
+    if df_form4 is None or df_form4.empty or not {"Ticker", "Action", "Value_USD"}.issubset(df_form4.columns):
+        return pd.DataFrame()
+
+    df = df_form4.copy()
+    df["_sym"] = df["Ticker"].astype(str).str.strip().str.upper().str.replace(".", "-", regex=False)
+    df["_action"] = df["Action"].astype(str).str.strip().str.capitalize()
+    df["_val"] = pd.to_numeric(df["Value_USD"], errors="coerce").fillna(0.0)
+    is_10b5_1 = (
+        df["Plan_10b5_1"].astype(str).str.strip().str.lower() == "yes"
+        if "Plan_10b5_1" in df.columns
+        else pd.Series(False, index=df.index)
+    )
+    df["_adhoc"] = ~is_10b5_1
+
+    piv = df.pivot_table(index="_sym", columns="_action", values="_val", aggfunc="sum", fill_value=0.0)
+    buy_usd = piv["Buy"] if "Buy" in piv.columns else pd.Series(0.0, index=piv.index)
+    sell_usd = piv["Sell"] if "Sell" in piv.columns else pd.Series(0.0, index=piv.index)
+
+    adhoc_buy_usd = (
+        df[(df["_action"] == "Buy") & df["_adhoc"]]
+        .groupby("_sym")["_val"]
+        .sum()
+    )
+    adhoc_sell_usd = (
+        df[(df["_action"] == "Sell") & df["_adhoc"]]
+        .groupby("_sym")["_val"]
+        .sum()
+    )
+    insider_col = "Insider" if "Insider" in df.columns else "_sym"
+    adhoc_buyers = (
+        df[(df["_action"] == "Buy") & df["_adhoc"]]
+        .groupby("_sym")[insider_col]
+        .nunique()
+    )
+
+    held = {str(t).strip().upper().replace(".", "-") for t in (portfolio_tickers or []) if str(t).strip()}
+
+    out = pd.DataFrame({"Ticker": piv.index})
+    out["Buy_USD"] = out["Ticker"].map(buy_usd).fillna(0.0)
+    out["Sell_USD"] = out["Ticker"].map(sell_usd).fillna(0.0)
+    out["Net_USD"] = out["Buy_USD"] - out["Sell_USD"]
+    out["AdHoc_Buy_USD"] = out["Ticker"].map(adhoc_buy_usd).fillna(0.0)
+    out["AdHoc_Sell_USD"] = out["Ticker"].map(adhoc_sell_usd).fillna(0.0)
+    out["AdHoc_Buyers"] = out["Ticker"].map(adhoc_buyers).fillna(0).astype(int)
+    out["In_Portfolio"] = out["Ticker"].isin(held)
+
+    signals: list[str] = []
+    reasons: list[str] = []
+    for _, r in out.iterrows():
+        net_m = r["Net_USD"] / 1e6
+        buyers = int(r["AdHoc_Buyers"])
+        in_port = bool(r["In_Portfolio"])
+        if r["Net_USD"] > 0 and buyers >= min_buyers_cluster:
+            sig = "INFLOW_CLUSTER"
+            reason = f"+${net_m:.1f}M net · {buyers} ad-hoc buyers" + (" · held" if in_port else "")
+        elif r["AdHoc_Buy_USD"] >= 1_000_000 and (r["Net_USD"] > 0 or buyers >= min_buyers_cluster):
+            sig = "INFLOW_WATCH"
+            reason = f"net ${net_m:+.1f}M · ad-hoc buy ${r['AdHoc_Buy_USD']/1e6:.1f}M" + (" · held" if in_port else "")
+        elif r["Net_USD"] <= -min_outflow_usd and (in_port or r["AdHoc_Sell_USD"] >= min_outflow_usd):
+            sig = "OUTFLOW_WARN"
+            reason = f"-${abs(net_m):.1f}M net · {buyers} ad-hoc buyers" + (" · held" if in_port else "")
+        else:
+            sig = "NEUTRAL"
+            reason = f"net ${net_m:+.1f}M · {buyers} ad-hoc buyers"
+        signals.append(sig)
+        reasons.append(reason)
+
+    out["Flow_Signal"] = signals
+    out["Flow_Reason"] = reasons
+    return out.sort_values("Net_USD", ascending=False).reset_index(drop=True)
+
+def collect_actionable_alerts(
+    portfolio_tickers: tuple[str, ...] | list[str] | None = None,
+    lookback_days: int = 30,
+    min_insider_usd: float = 250_000.0,
+    min_funds_action: int = 3,
+    sec_timeout_seconds: float = 25.0,
+) -> dict[str, pd.DataFrame]:
+    """Entrypoint for investment_alerts.py: returns actionable 13F & Form 4 rows."""
+    tickers = tuple(portfolio_tickers or _load_portfolio_tickers())
+    empty = {
+        "consensus_act": pd.DataFrame(),
+        "insider_act": pd.DataFrame(),
+        "flow_in": pd.DataFrame(),
+        "flow_out": pd.DataFrame(),
+    }
+
+    def _fetch_13f() -> pd.DataFrame:
+        consensus, _, _ = compute_consensus_buys(min_funds=2, top_n=25)
+        scored_13f = score_consensus_buys(
+            consensus, portfolio_tickers=tickers, min_funds_action=min_funds_action
+        )
+        if scored_13f is None or scored_13f.empty:
+            return pd.DataFrame()
+        return scored_13f[scored_13f["Action_Signal"] == "ACT"]
+
+    def _fetch_form4() -> pd.DataFrame:
+        return fetch_form4_cluster_buys(
+            tickers, lookback_days=lookback_days, min_value_usd=min_insider_usd
+        )
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="sec_alerts") as pool:
+        fut_13f = pool.submit(_fetch_13f)
+        fut_f4 = pool.submit(_fetch_form4)
+
+        try:
+            act_13f = fut_13f.result(timeout=sec_timeout_seconds)
+        except FuturesTimeoutError:
+            print(f"[alerts] 13F consensus timed out after {sec_timeout_seconds:.0f}s; skipping.")
+            act_13f = pd.DataFrame()
+        except Exception as exc:
+            print(f"[alerts] 13F consensus error: {type(exc).__name__}: {exc}")
+            act_13f = pd.DataFrame()
+
+        try:
+            form4 = fut_f4.result(timeout=sec_timeout_seconds)
+        except FuturesTimeoutError:
+            print(f"[alerts] Form 4 fetch timed out after {sec_timeout_seconds:.0f}s; skipping.")
+            form4 = pd.DataFrame()
+        except Exception as exc:
+            print(f"[alerts] Form 4 fetch error: {type(exc).__name__}: {exc}")
+            form4 = pd.DataFrame()
+
+    if form4 is None or form4.empty:
+        return {**empty, "consensus_act": act_13f}
+
+    scored_f4 = score_insider_activity(form4, portfolio_tickers=tickers)
+    act_f4 = (
+        scored_f4[scored_f4["Action_Signal"] == "ACT"]
+        if scored_f4 is not None and not scored_f4.empty
+        else pd.DataFrame()
+    )
+
+    flow_df = compute_insider_net_flow(form4, portfolio_tickers=tickers)
+    flow_in = (
+        flow_df[flow_df["Flow_Signal"].isin(["INFLOW_CLUSTER", "INFLOW_WATCH"])]
+        if flow_df is not None and not flow_df.empty
+        else pd.DataFrame()
+    )
+    flow_out = (
+        flow_df[flow_df["Flow_Signal"] == "OUTFLOW_WARN"]
+        if flow_df is not None and not flow_df.empty
+        else pd.DataFrame()
+    )
+
+    return {"consensus_act": act_13f, "insider_act": act_f4,"flow_in": flow_in,"flow_out": flow_out,}
 
 def _clean_str(val) -> str:
     if val is None:
@@ -193,15 +630,12 @@ def fetch_institutional_activity(fund_name: str, cik: str) -> dict:
         exits = df[df['Status'] == 'CLOSED'].sort_values(by='PrevValue', ascending=False)
         
         return {
-            "fund": report.management_company_name,
-            "period": report.report_period,
-            "total_value": report.total_value,
-            "new_buys": new_buys,
-            "additions": additions,
-            "reductions": reductions,
-            "exits": exits,
-            "shares_col": shares_col,
-        }
+          "fund": report.management_company_name, 
+          "period": str(getattr(report, "report_period", "") or getattr(latest_filing, "report_date", "") or filing_date),
+          "filing_date": filing_date or str(getattr(latest_filing, "report_date", "") or ""),
+          "total_value": report.total_value, "new_buys": new_buys,
+          "additions": additions, "reductions": reductions,
+          "exits": exits, "shares_col": shares_col,}
         
     except Exception as e:
         return {"error": str(e)}
@@ -270,18 +704,14 @@ def _render_insider_trading_panel() -> None:
             args=(default_csv,),
         )
     with col_d:
-        lookback_days = st.selectbox("Lookback", [30, 60, 90, 180], index=2, key="form4_days")
+        lookback_days = st.selectbox("Lookback (days)", [7, 14, 30, 60, 90, 180], index=2, key="form4_days")
     with col_v:
         min_val = st.number_input("Min Value ($)", min_value=0, value=100_000, step=50_000, key="form4_min_usd")
 
     col_chk, col_help, col_exec = st.columns([2.2, 3.8, 1], vertical_alignment="center")
     with col_chk:
-        exclude_10b5_1 = st.checkbox(
-            "Exclude 10b5-1 plans (when detectable)",
-            value=False,
-            key="form4_no_10b5_1",
-            help="Rule 10b5-1 trades are pre-scheduled in advance; excluding them highlights discretionary filings.",
-        )
+        exclude_10b5_1 = st.checkbox("Exclude 10b5-1 plans (when detectable)", value=True, key="form4_no_10b5_1",
+            help="Rule 10b5-1 trades are pre-scheduled in advance; excluding them highlights discretionary filings.",)
     with col_help:
         st.caption("Pre-scheduled trading plans set up ahead of time (lower conviction than ad-hoc trades).")
     with col_exec:
@@ -379,25 +809,110 @@ def _render_insider_trading_panel() -> None:
         if "Plans_10b5_1" in summary_df.columns:
             summary_df["Plans_10b5_1"] = summary_df["Plans_10b5_1"].astype(str)
 
-        st.markdown("**Grouped Totals (Ticker + Action)**")
-        sum_cols = [
-            c
-            for c in ["Ticker", "Action", "Trades", "Total_Shares", "Total Value", "Plans_10b5_1"]
-            if c in summary_df.columns
-        ]
+        summary_df["Total Value"] = summary_df["Total_Value_USD"].apply(
+          lambda v: f"${v/1e6:,.2f}M" if v >= 1e6 else f"${v:,.0f}")
+        summary_df = summary_df.sort_values("Total_Value_USD", ascending=False)
 
-        header_labels = {
-            "Ticker": "Ticker",
-            "Action": "Action",
-            "Trades": "Trades",
-            "Total_Shares": "Shares",
-            "Total Value": "Total Value",
-            "Plans_10b5_1": "10b5-1 Plans",
-        }
-        center_cols = {"Trades", "Plans_10b5_1"}
+        if "Filed" in filtered.columns:
+            filed_dt = pd.to_datetime(filtered["Filed"], errors="coerce")
+            date_ranges = (
+                filtered.assign(_filed=filed_dt)
+                .groupby(["Ticker", "Action"], as_index=False)
+                .agg(_min_filed=("_filed", "min"), _max_filed=("_filed", "max"))
+            )
+
+            def _fmt_range(row) -> str:
+                lo, hi = row["_min_filed"], row["_max_filed"]
+                if pd.isna(lo) and pd.isna(hi):
+                    return "—"
+                if pd.isna(lo):
+                    return hi.strftime("%Y-%m-%d")
+                if pd.isna(hi) or lo == hi:
+                    return lo.strftime("%Y-%m-%d")
+                return f"{lo.strftime('%Y-%m-%d')} → {hi.strftime('%Y-%m-%d')}"
+
+            date_ranges["Date Range"] = date_ranges.apply(_fmt_range, axis=1)
+            summary_df = summary_df.merge(
+                date_ranges[["Ticker", "Action", "Date Range"]],
+                on=["Ticker", "Action"],
+                how="left",
+            )
+
+        st.markdown("**Grouped Totals (Ticker + Action)**")
+        if {"Ticker", "Action", "Value_USD"}.issubset(filtered.columns):
+          f_adhoc = filtered[
+              filtered.get("Plan_10b5_1", pd.Series("No", index=filtered.index))
+              .astype(str).str.strip().str.lower() != "yes"
+          ]
+          piv = (
+              filtered.pivot_table(
+                  index="Ticker", columns="Action", values="Value_USD",
+                  aggfunc="sum", fill_value=0.0,
+              )
+          )
+          buy_usd = piv["Buy"] if "Buy" in piv.columns else 0.0
+          sell_usd = piv["Sell"] if "Sell" in piv.columns else 0.0
+          net_df = (buy_usd - sell_usd).reset_index(name="Net_USD")
+          adhoc_buyers = (
+              f_adhoc[f_adhoc["Action"] == "Buy"]
+              .groupby("Ticker")["Insider"].nunique()
+              .rename("AdHoc_Buyers")
+          )
+          net_df = net_df.merge(adhoc_buyers, on="Ticker", how="left").fillna({"AdHoc_Buyers": 0})
+          net_df["Flow"] = net_df.apply(
+              lambda r: f"🟢 +${r['Net_USD']/1e6:.1f}M ({int(r['AdHoc_Buyers'])} buyers)"
+              if r["Net_USD"] > 0 and r["AdHoc_Buyers"] >= 2
+              else (f"🟡 +${r['Net_USD']/1e6:.1f}M" if r["Net_USD"] > 0 else f"🔴 -${abs(r['Net_USD'])/1e6:.1f}M"),
+              axis=1,
+          )
+          with st.expander("Net Flow & Ad-Hoc Buyer Breadth (Early Inflow/Outflow)", expanded=True):
+              flow_view = net_df.sort_values("Net_USD", ascending=False)[["Ticker", "Flow", "AdHoc_Buyers"]].copy()
+              flow_view["AdHoc_Buyers"] = flow_view["AdHoc_Buyers"].astype(int).astype(str)
+              hdr_style = (
+                  "background-color:#2b2f36;color:#e6e9ef;"
+                  "padding:8px 12px;border-bottom:1px solid rgba(250,250,250,0.22);"
+                  "white-space:nowrap;"
+              )
+              ths = (
+                  f"<th style='text-align:left;{hdr_style}'>Ticker</th>"
+                  f"<th style='text-align:left;{hdr_style}'>Flow (Net Flow USD (Buy - Sell))</th>"
+                  f"<th style='text-align:center;{hdr_style}'>AdHoc_Buyers</th>"
+              )
+              rows_html = "".join(
+                  "<tr>"
+                  f"<td style='text-align:left;padding:6px 12px;border-bottom:1px solid rgba(250,250,250,0.08);'>{r['Ticker']}</td>"
+                  f"<td style='text-align:left;padding:6px 12px;border-bottom:1px solid rgba(250,250,250,0.08);'>{r['Flow']}</td>"
+                  f"<td style='text-align:center;padding:6px 12px;border-bottom:1px solid rgba(250,250,250,0.08);'>{r['AdHoc_Buyers']}</td>"
+                  "</tr>"
+                  for _, r in flow_view.iterrows()
+              )
+              st.markdown(
+                  "<div style='width:100%;overflow-x:auto;'>"
+                  "<table style='width:100%;border-collapse:collapse;table-layout:fixed;'>"
+                  f"<thead><tr>{ths}</tr></thead><tbody>{rows_html}</tbody>"
+                  "</table></div>",
+                  unsafe_allow_html=True,
+              )
+
+        scored_summary = score_insider_activity(
+          summary_df.rename(columns={"Total_Value_USD": "Value_USD"}),
+          portfolio_tickers=portfolio_tickers,)
+        summary_df["Signal"] = scored_summary["Signal"]
+        summary_df["Action_Signal"] = scored_summary["Action_Signal"]
+        act_groups = int((summary_df["Action_Signal"] == "ACT").sum())
+        if act_groups:
+            st.success(f"⚡ {act_groups} insider group(s) flagged **ACT** (ad-hoc buy in portfolio or ≥$1M).")
+        sum_cols = [c for c in ["Signal", "Ticker", "Action", "Date Range", "Trades", "Total_Shares", "Total Value", "Plans_10b5_1"] if c in summary_df.columns]
+
+        header_labels = {"Ticker": "Ticker", "Action": "Action",
+                         "Date Range": "Date Range", "Trades": "Trades",
+                         "Total_Shares": "Shares", "Total Value": "Total Value",
+                          "Plans_10b5_1": "10b5-1 Plans",}
+        center_cols = {"Date Range", "Trades", "Plans_10b5_1"}
 
         ths = "".join(
             f"<th style='text-align:{'center' if c in center_cols else 'left'};"
+            f"background-color:#2b2f36;color:#e6e9ef;"
             f"padding:8px 12px;border-bottom:1px solid rgba(250,250,250,0.18);'>"
             f"{header_labels.get(c, c)}</th>"
             for c in sum_cols
@@ -475,6 +990,9 @@ def _render_insider_trading_panel() -> None:
             cols = cols[:insert_at] + ["Group Total"] + cols[insert_at:]
 
     styled = disp[cols].style
+    disp = score_insider_activity(disp, portfolio_tickers=portfolio_tickers)
+    if "Signal" not in cols:
+        cols = ["Signal"] + cols
     if "Action" in cols:
         styled = styled.map(_color_action, subset=["Action"])
     styled = styled.set_properties(**{"text-align": "center"})
@@ -499,6 +1017,7 @@ def render_institutional_activity():
     with btn_13f:
         if st.button("🔄 Load 13F Activity", type="primary", use_container_width=True):
             st.session_state["inst_mode"] = "13f"
+            fetch_institutional_activity.clear()
 
             all_exits = []
             all_errors = []
@@ -523,6 +1042,9 @@ def render_institutional_activity():
                             "Company": row.get("Issuer", ""),
                             "Value": float(row.get("PrevValue", 0)) * 1000,
                             "Status": "EXIT",
+                            "Period": _clean_str(data.get("period")),
+                            "FilingDate": _clean_str(data.get("filing_date")),
+                            "FiledAt": _clean_str(data.get("filed_at")),
                         })
 
             progress_bar.empty()
@@ -553,6 +1075,12 @@ def render_institutional_activity():
     raw_buys = bundle["raw_buys"]
     df_exits = bundle["df_exits"]
     all_errors = bundle["all_errors"]
+    
+    def _format_date_span(series: pd.Series) -> str:
+      vals = sorted({str(v).strip()[:10] for v in series.dropna() if str(v).strip()})
+      if not vals:
+          return "—"
+      return vals[0] if len(vals) == 1 else f"{vals[0]} → {vals[-1]}"
 
     if all_errors:
         with st.expander(f"⚠️ {len(all_errors)} funds could not be loaded"):
@@ -575,10 +1103,37 @@ def render_institutional_activity():
         disp_consensus["Total Value"] = disp_consensus["Total_Value_Bought"].apply(
             lambda v: f"${v/1e9:,.2f}B" if v >= 1e9 else f"${v/1e6:,.2f}M"
         )
+        def _row_date_range(r) -> str:
+          raw = str(r.get("Filing_Dates") or r.get("Periods") or "").strip()
+          if not raw:
+              return "—"
+          return _format_date_span(pd.Series([x.strip() for x in raw.split(",") if x.strip()]))
+
+        disp_consensus["Date Range"] = disp_consensus.apply(_row_date_range, axis=1)
+        disp_consensus = score_consensus_buys(disp_consensus, portfolio_tickers=_load_portfolio_tickers())
+        act_count = int((disp_consensus["Action_Signal"] == "ACT").sum())
+        if act_count:
+            st.success(f"⚡ {act_count} consensus buy(s) flagged **ACT** — review for allocation/entry.")
+
+        def _style_consensus_row(row):
+            sig = row.get("Action_Signal", "")
+            if sig == "ACT":
+                bg = "background-color: rgba(34, 197, 94, 0.16); color: #dcfce7; font-weight: 600;"
+            elif sig == "WATCH":
+                bg = "background-color: rgba(234, 179, 8, 0.12);"
+            else:
+                bg = ""
+            return [bg] * len(row)
+
+        styled_consensus = (
+            disp_consensus[["Signal", "Ticker", "Company", "Date Range", "Funds_Buying", "Total Value", "Action_Reason", "Funds_List", "Action_Signal"]]
+            .style.apply(_style_consensus_row, axis=1)
+        )
         st.dataframe(
-            disp_consensus[["Ticker", "Company", "Funds_Buying", "Total Value", "Funds_List"]],
+            styled_consensus,
             use_container_width=True,
             hide_index=True,
+            column_config={"Action_Signal": None},
         )
     else:
         st.info("No new buys recorded in the latest filings.")
@@ -595,8 +1150,12 @@ def render_institutional_activity():
         top_single_buys["Value"] = top_single_buys["Value"].apply(
             lambda v: f"${v/1e9:,.2f}B" if v >= 1e9 else f"${v/1e6:,.2f}M"
         )
+        filing_s = top_single_buys["FilingDate"] if "FilingDate" in top_single_buys.columns else pd.Series("", index=top_single_buys.index)
+        period_s = top_single_buys["Period"] if "Period" in top_single_buys.columns else pd.Series("", index=top_single_buys.index)
+        top_single_buys["Filed"] = (filing_s.fillna("").astype(str).str.strip()
+            .where(lambda s: s != "", period_s.fillna("").astype(str).str.strip()).str[:10].replace("", "—"))
         st.dataframe(
-            top_single_buys[["Fund", "Ticker", "Company", "Value"]],
+            top_single_buys[["Filed", "Fund", "Ticker", "Company", "Value"]],
             use_container_width=True,
             hide_index=True,
         )
@@ -623,8 +1182,14 @@ def render_institutional_activity():
         consensus_exits["Total Value"] = consensus_exits["Total_Value_Sold"].apply(
             lambda v: f"${v/1e9:,.2f}B" if v >= 1e9 else f"${v/1e6:,.2f}M"
         )
+        exit_ranges = (
+          df_exits.groupby(["Ticker", "Company"], as_index=False)["FilingDate"]
+          .agg(lambda s: _format_date_span(s))
+          .rename(columns={"FilingDate": "Date Range"})
+        )
+        consensus_exits = consensus_exits.merge(exit_ranges, on=["Ticker", "Company"], how="left")
         st.dataframe(
-            consensus_exits[["Ticker", "Company", "Funds_Exiting", "Total Value", "Funds_List"]].head(20),
+            consensus_exits[["Ticker", "Company", "Date Range", "Funds_Exiting", "Total Value", "Funds_List"]].head(20),
             use_container_width=True,
             hide_index=True,
         )
@@ -646,7 +1211,7 @@ def _get_shares_outstanding(ticker: str) -> float | None:
 @st.cache_data(ttl=3600 * 6, show_spinner=False)
 def fetch_form4_cluster_buys(
     tickers: tuple[str, ...],
-    lookback_days: int = 90,
+    lookback_days: int = 30,
     min_value_usd: float = 100_000.0,
 ) -> pd.DataFrame:
     if not tickers:

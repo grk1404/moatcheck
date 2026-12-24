@@ -14,8 +14,11 @@ logger = logging.getLogger(__name__)
 
 import requests
 
+
+
 import threading
-_thread_local = threading.local()
+
+_AUTH_RESET_LOCK = threading.Lock()
 
 def reset_yfinance_auth_state() -> None:
     """Clear yfinance singleton YfData cookie/crumb/session so next call re-authenticates."""
@@ -135,7 +138,7 @@ def get_live_quote(sym: str, retries: int = 2, allow_info: bool = False) -> tupl
     return None, None
 
 
-def get_live_prices(symbols) -> dict[str, tuple[float, float, str]]:
+def get_live_prices(symbols, fallback_single: bool = False) -> dict[str, tuple[float, float, str]]:
     """{symbol: (last, prev, date)} — batch yf.download first, per-ticker fallback."""
     import yfinance as yf
     import pandas as pd
@@ -148,7 +151,7 @@ def get_live_prices(symbols) -> dict[str, tuple[float, float, str]]:
     for i in range(0, len(syms), 200):
         part = syms[i:i + 200]
         try:
-            d = yf.download(part, period="10d", progress=False, threads=True,
+            d = yf.download(part, period="10d", progress=False, threads=min(4, len(part)),
                             session=_get_session(), auto_adjust=False)
             if d is None or d.empty:
                 continue
@@ -166,8 +169,8 @@ def get_live_prices(symbols) -> dict[str, tuple[float, float, str]]:
             if last > 0 and prev > 0:
                 out[sym] = (last, prev, pd.Timestamp(col.index[-1]).strftime("%Y-%m-%d"))
 
-    # fallback to per-ticker for anything the batch missed
-    for sym in [s for s in syms if s not in out]:
+    # fallback to per-ticker only when explicitly requested (avoids 429 storms in bulk runs)
+    for sym in ([s for s in syms if s not in out] if fallback_single else []):
         last, prev = get_live_quote(sym)
         if last is not None and last > 0:
             prev_val = float(prev) if prev is not None else float(last)

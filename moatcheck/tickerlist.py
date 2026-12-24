@@ -1,3 +1,4 @@
+# tickerlist.py
 from __future__ import annotations
 
 import json
@@ -9,9 +10,9 @@ import streamlit as st
 import re
 
 # Disk cache for the universe — survives Streamlit restarts
-UNIVERSE_CACHE = Path("data/universe.json")
+UNIVERSE_CACHE = Path("data/screener/universe.json")
 UNIVERSE_TTL = 7 * 24 * 3600  # 7 days
-UNIVERSE_VERSION = 4   # bump whenever the filter logic changes (4: NASDAQ rows were dropped by a case bug)
+UNIVERSE_VERSION = 5   # bump whenever the filter logic changes (4: NASDAQ rows were dropped by a case bug)
 
 
 def _load_disk_cache() -> pd.DataFrame | None:

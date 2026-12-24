@@ -26,6 +26,9 @@ import io
 import os
 import re
 import sys
+import numpy as np
+import pandas as pd
+
 
 # faulthandler.enable(file=sys.stderr, all_threads=True)
 # if hasattr(signal, "SIGBREAK"):
@@ -37,6 +40,45 @@ import sys
 # holds log lines in memory until the buffer fills or the process exits cleanly.
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', line_buffering=True, write_through=True)
 sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', line_buffering=True, write_through=True)
+
+class _AlertLogFilterStream:
+    """Allow only alert-service lines and alert-impacting errors into alerts.log."""
+
+    _ALLOW_MARKERS = (
+        "[alerts]",
+        "Traceback (most recent call last)",
+        "CRITICAL",
+    )
+
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
+        self._buf = ""
+
+    def _keep(self, line: str) -> bool:
+        return any(m in line for m in self._ALLOW_MARKERS)
+
+    def write(self, s):
+        if not s:
+            return 0
+        self._buf += s
+        written = len(s)
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            if self._keep(line):
+                self._wrapped.write(line + "\n")
+        return written
+
+    def flush(self):
+        if self._buf and self._keep(self._buf):
+            self._wrapped.write(self._buf)
+            self._buf = ""
+        self._wrapped.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+if os.environ.get("MOATCHECK_SERVICE_LOG", "1") == "1":
+    sys.stdout = _AlertLogFilterStream(sys.stdout)
     
 import warnings
 
@@ -53,6 +95,8 @@ import logging
 logging.captureWarnings(False)
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)   # "possibly delisted" noise
 logging.getLogger("yfinance_cache").setLevel(logging.CRITICAL)
+logging.getLogger("streamlit").setLevel(logging.CRITICAL)
+logging.getLogger("streamlit.runtime.caching.cache_data_api").setLevel(logging.CRITICAL)
 
 import json
 import threading
@@ -63,6 +107,7 @@ from pathlib import Path
 import pandas as pd
 import requests
 from moatcheck.valuation import analyze_ticker_safe, classify_discount_tier
+from institutions import collect_actionable_alerts
 
 # ----------------------------------------------------------------
 # Timestamped logging — patches print() so every line gets a prefix
@@ -121,6 +166,13 @@ CONFIG = {
     "institutional_top_n": 8,                   # max tickers per alert
     "institutional_check_hours": 24,            # how often to poll EDGAR (quarterly filings, daily check)
     "institutional_cooldown_hours": 24 * 30,    # ~30 days per (period, ticker) so it doesn't repeat
+    "actionable_alerts_hour_ct": 9,             # daily CT hour to run (e.g., 9 = 9:00 AM CT)
+    "actionable_alerts_lookback_days": 7,
+    "actionable_alerts_min_insider_usd": 250_000.0,
+    "actionable_alerts_min_funds": 3,
+    "actionable_alerts_cooldown_hours": 24 * 7, # 7 days per (kind, ticker) so repeat hits stay quiet
+    "form4_exclude_10b5_1": True,
+    "form4_net_flow_cooldown_hours": 24 * 7,
 }
 
 # Where we persist which alerts we've already sent
@@ -446,6 +498,7 @@ def check_bargain_hits(df: pd.DataFrame) -> list[dict]:
             })
         except Exception as e:
             print(f"[alerts] Bargain check failed for {sym}: {type(e).__name__}: {e}")
+            continue
 
     return hits
 
@@ -922,8 +975,9 @@ def build_startup_report(df: pd.DataFrame, now_ct: datetime) -> tuple[str, list,
 
 
 def run_startup_report() -> int:
-    """Send the full startup status. Returns 1 if the report was sent, 0 if not.
+    """Send the full startup status, plus initial actionable/13F/Form-4 flow alerts.
 
+    Returns 1 if the report was sent, 0 if not.
     Hits it lists are recorded as already alerted, so the first regular sweep does not repeat them.
     A restart within startup_report_min_minutes of the last report (a crash loop) sends one line instead.
     """
@@ -931,10 +985,14 @@ def run_startup_report() -> int:
     state = load_state()
     last = float(state.get("_last_startup_report", 0) or 0)
     if time.time() - last < CONFIG["startup_report_min_minutes"] * 60:
-        print("[alerts] Startup report skipped: one was sent less than "
-              f"{CONFIG['startup_report_min_minutes']} minutes ago (restart loop?).")
-        send_alert(f"🔄 MoatCheck alert service restarted {now:%Y-%m-%d %H:%M} CT "
-                   f"(full report was sent {int((time.time() - last) / 60)} min ago).")
+        print(
+            "[alerts] Startup report skipped: one was sent less than "
+            f"{CONFIG['startup_report_min_minutes']} minutes ago (restart loop?)."
+        )
+        send_alert(
+            f"🔄 MoatCheck alert service restarted {now:%Y-%m-%d %H:%M} CT "
+            f"(full report was sent {int((time.time() - last) / 60)} min ago)."
+        )
         return 0
 
     df = load_positions(CONFIG["csv_path"])
@@ -944,14 +1002,36 @@ def run_startup_report() -> int:
     if not send_alert(message):
         print("[alerts] Startup report could not be delivered.")
         return 0
+
     state = load_state()
     for kind, sym in hits:
         mark_alerted(kind, sym, state)
     state["_last_startup_report"] = time.time()
     if sleeve_today and _in_signal_window(now):
-        state["_tqqq_signal_date"] = now.date().isoformat()     # the report carried today's Sleeve signal
+        state["_tqqq_signal_date"] = now.date().isoformat()  # the report carried today's Sleeve signal
+
+    # Fire actionable alerts (13F consensus, Form 4 insider, and Net Flow IN/OUT) on restart
+    # so subsequent loop ticks only follow their timer/cooldown rules.
+    sent_actionable = 0
+    sent_13f = 0
+    try:
+        sent_actionable = int(_run_actionable_alerts_check(state) or 0)
+    except Exception as exc:
+        print(f"[alerts] Startup actionable alerts failed: {type(exc).__name__}: {exc}")
+
+    try:
+        sent_13f = int(_run_institutional_check(state) or 0)
+    except Exception as exc:
+        print(f"[alerts] Startup 13F check failed: {type(exc).__name__}: {exc}")
+
+    state["_last_actionable_check"] = time.time()
+    state["_last_13f_check"] = time.time()
     save_state(state)
-    print(f"[alerts] Startup report sent ({len(hits)} threshold hit(s) recorded).")
+
+    print(
+        f"[alerts] Startup report sent ({len(hits)} threshold hit(s) recorded; "
+        f"actionable={sent_actionable}, 13f={sent_13f})."
+    )
     return 1
 
 
@@ -1006,6 +1086,87 @@ def _fmt_usd_compact(v: float) -> str:
         return f"${v/1e6:.1f}M"
     return f"${v:,.0f}"
 
+#=============================================== INSTITUTIONAL ACTIVITY ALERTS ========================================================
+
+def compute_13f_net_flow(
+    df: pd.DataFrame,
+    latest_period: str,
+    portfolio_tickers: set[str] | None = None,
+    passive_patterns: tuple[str, ...] = (
+        "VANGUARD",
+        "BLACKROCK",
+        "STATE STREET",
+        "ISHARES",
+        "DIREXION",
+    ),
+) -> pd.DataFrame:
+    """Compute period-locked active-fund 13F net flow (share-adjusted USD + breadth)."""
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    portfolio_tickers = portfolio_tickers or set()
+    cur = df[df["period_of_report"] == latest_period].copy()
+    if cur.empty:
+        return pd.DataFrame()
+
+    fund_u = cur["fund"].astype(str).str.upper()
+    cur = cur[~fund_u.str.contains("|".join(passive_patterns), regex=True, na=False)]
+    cur = cur.sort_values("filing_date").drop_duplicates(
+        subset=["fund", "period_of_report", "ticker"], keep="last"
+    )
+    if cur.empty:
+        return pd.DataFrame()
+
+    shares = pd.to_numeric(cur["shares"], errors="coerce").fillna(0.0)
+    prev_shares = pd.to_numeric(cur["prev_shares"], errors="coerce").fillna(0.0)
+    val = pd.to_numeric(cur["value_usd"], errors="coerce").fillna(0.0)
+    prev_val = pd.to_numeric(cur["prev_value_usd"], errors="coerce").fillna(0.0)
+
+    ref_px = np.where(
+        prev_shares > 0,
+        prev_val / prev_shares,
+        np.where(shares > 0, val / shares, 0.0),
+    )
+    delta_shares = shares - prev_shares
+    cur["flow_usd"] = delta_shares * ref_px
+    cur["abs_flow_usd"] = cur["flow_usd"].abs()
+    cur["dir"] = np.where(
+        delta_shares > 0, "ADD", np.where(delta_shares < 0, "TRIM", "FLAT")
+    )
+
+    grouped = (
+        cur.groupby("ticker", as_index=False)
+        .agg(
+            signal_date=("filing_date", "max"),
+            funds_active=("fund", "nunique"),
+            funds_add=("dir", lambda s: int((s == "ADD").sum())),
+            funds_trim=("dir", lambda s: int((s == "TRIM").sum())),
+            net_flow_usd=("flow_usd", "sum"),
+            gross_flow_usd=("abs_flow_usd", "sum"),
+            buyers=("fund", lambda s: ", ".join(sorted(set(s[cur.loc[s.index, "dir"] == "ADD"])))),
+            trimmers=("fund", lambda s: ", ".join(sorted(set(s[cur.loc[s.index, "dir"] == "TRIM"])))),
+        )
+    )
+
+    grouped["net_breadth"] = grouped["funds_add"] - grouped["funds_trim"]
+    grouped["flow_ratio"] = np.where(
+        grouped["gross_flow_usd"] > 0,
+        grouped["net_flow_usd"] / grouped["gross_flow_usd"],
+        0.0,
+    )
+    grouped["in_portfolio"] = grouped["ticker"].isin(portfolio_tickers)
+
+    conditions = [
+        (grouped["funds_add"] >= 3) & (grouped["net_breadth"] >= 2) & (grouped["flow_ratio"] >= 0.35),
+        (grouped["funds_trim"] >= 3) & (grouped["net_breadth"] <= -2) & (grouped["flow_ratio"] <= -0.35),
+    ]
+    choices = [
+        np.where(grouped["in_portfolio"], "13F_FLOW_ADD", "13F_FLOW_IN"),
+        "13F_FLOW_OUT",
+    ]
+    grouped["Flow_Signal"] = np.select(conditions, choices, default="NEUTRAL")
+
+    return grouped.sort_values(["net_breadth", "net_flow_usd"], ascending=False)
 
 def check_institutional_consensus_buys() -> list[dict]:
     """Return top consensus NEW 13F buys across FAMOUS_FUNDS."""
@@ -1068,10 +1229,253 @@ def _run_institutional_check(state: dict) -> int:
         CONFIG["institutional_cooldown_hours"],
     )
 
+_10B5_1_RE = re.compile(r"\b10b5[-\s]?1\b|rule\s*10b5|trading\s*plan|automatic(ally)?\s*sold", re.IGNORECASE)
+_USD_RE = re.compile(r"\$?([0-9]+(?:\.[0-9]+)?)\s*([KMB])?", re.IGNORECASE)
+
+
+def _row_is_10b5_1(row: pd.Series) -> bool:
+    for col in (
+        "is_10b5_1", "ten_b5_1", "plan_10b5_1", "Footnote", "Footnotes",
+        "Plan", "Trading_Plan", "Code", "Tx_Code", "Action_Reason", "Flow_Reason", "Notes",
+    ):
+        if col not in row.index:
+            continue
+        val = row[col]
+        if isinstance(val, bool) and val:
+            return True
+        if val is not None and _10B5_1_RE.search(str(val)):
+            return True
+    return False
+
+
+def _parse_signed_flow_usd(row: pd.Series) -> float:
+    for col in ("net_flow_usd", "Net_Flow_USD", "Value_USD", "Amount_USD", "USD"):
+        if col in row.index and pd.notna(row[col]):
+            try:
+                return float(row[col])
+            except Exception:
+                pass
+    text = " ".join(str(row.get(c, "")) for c in ("Action_Reason", "Flow_Reason", "Summary"))
+    m = re.search(r"([+-]?\$?\s*-?)\$?([0-9]+(?:\.[0-9]+)?)\s*([KMB])?", text, re.IGNORECASE)
+    if not m:
+        m = _USD_RE.search(text)
+        if not m:
+            return 0.0
+        prefix, amt_s, unit_s = "", m.group(1), m.group(2)
+    else:
+        prefix, amt_s, unit_s = m.group(1), m.group(2), m.group(3)
+    amt = float(amt_s)
+    mult = {"K": 1e3, "M": 1e6, "B": 1e9}.get((unit_s or "").upper(), 1.0)
+    val = amt * mult
+    low = text.lower()
+    is_neg = (
+        "-" in prefix
+        or "$-" in text
+        or "net outflow" in low
+        or "0 ad-hoc buyers" in low
+        or any(k in low for k in ("sell", "sale", "outflow", "trim", "disp"))
+    )
+    return -abs(val) if is_neg else abs(val)
+
+
+def compute_form4_net_flow(portfolio_tickers: set[str]) -> list[dict]:
+    """Compute portfolio Form 4 net flow strictly via institutions.py (excluding 10b5-1)."""
+    if not portfolio_tickers:
+        return []
+
+    from institutions import compute_insider_net_flow, fetch_form4_cluster_buys
+
+    tickers = tuple(sorted({str(t).strip().upper().replace(".", "-") for t in portfolio_tickers if str(t).strip()}))
+    if not tickers:
+        return []
+
+    df_raw = fetch_form4_cluster_buys(
+        tickers,
+        lookback_days=int(CONFIG.get("form4_lookback_days", 30)),
+        min_value_usd=float(CONFIG.get("form4_min_value_usd", 100_000.0)),
+    )
+    if df_raw is None or df_raw.empty:
+        return []
+
+    df_work = df_raw.copy()
+    if bool(CONFIG.get("form4_exclude_10b5_1", True)) and "Plan_10b5_1" in df_work.columns:
+        df_work = df_work[df_work["Plan_10b5_1"].astype(str).str.strip().str.lower() != "yes"]
+    if df_work.empty:
+        return []
+
+    flow_df = compute_insider_net_flow(df_work, portfolio_tickers=set(tickers))
+    if flow_df is None or flow_df.empty:
+        return []
+
+    out: list[dict] = []
+    for _, row in flow_df.iterrows():
+        sym = str(row.get("Ticker") or "").strip().upper()
+        if not sym:
+            continue
+        net_usd = float(row.get("Net_USD") or 0.0)
+        flow_sig = str(row.get("Flow_Signal") or "NEUTRAL").strip()
+        if flow_sig in ("INFLOW_CLUSTER", "INFLOW_WATCH") or net_usd > 0:
+            signal = "FORM4_NET_IN"
+        elif flow_sig == "OUTFLOW_WARN" or net_usd < 0:
+            signal = "FORM4_NET_OUT"
+        else:
+            signal = "FORM4_FLAT"
+
+        out.append({
+            "ticker": sym,
+            "signal": signal,
+            "flow_signal": flow_sig,
+            "net_usd": net_usd,
+            "buy_usd": float(row.get("Buy_USD") or 0.0),
+            "sell_usd": float(row.get("Sell_USD") or 0.0),
+            "adhoc_buyers": int(row.get("AdHoc_Buyers") or 0),
+            "detail": str(row.get("Flow_Reason") or "").strip(),
+        })
+    return out
+
+
+def _entries_form4_net_flow(df: pd.DataFrame) -> list:
+    if df is None or df.empty or "Symbol" not in df.columns:
+        return []
+    held = {str(s).strip().upper() for s in df["Symbol"].dropna() if str(s).strip()}
+    rows = compute_form4_net_flow(held)
+    if not rows:
+        return []
+
+    rows.sort(key=lambda r: r["net_usd"], reverse=True)
+    entries = []
+    for r in rows:
+        net = r["net_usd"]
+        buy = r.get("buy_usd", 0.0)
+        sell = r.get("sell_usd", 0.0)
+        buyers = r.get("adhoc_buyers", 0)
+        flow_sig = r.get("flow_signal", "NEUTRAL")
+
+        if net > 0:
+            tag = "INFLOW"
+            net_s = f"+{_fmt_usd_compact(abs(net))}"
+        elif net < 0:
+            tag = "OUTFLOW"
+            net_s = f"-{_fmt_usd_compact(abs(net))}"
+        else:
+            tag = "FLAT"
+            net_s = "$0"
+
+        parts = [f"Net {net_s}"]
+        if buy > 0 or sell > 0:
+            parts.append(f"Buy {_fmt_usd_compact(buy)} / Sell {_fmt_usd_compact(sell)}")
+        if buyers > 0:
+            parts.append(f"{buyers} ad-hoc buyer{'s' if buyers != 1 else ''}")
+        if flow_sig and flow_sig != "NEUTRAL":
+            parts.append(flow_sig)
+
+        line = f"[{tag}] {r['ticker']}: " + " | ".join(parts)
+        entries.append((f"F4_FLOW:{r['signal']}", r["ticker"], line))
+    return entries
+
+
+def _run_actionable_alerts_check(state: dict) -> int:
+    """Fetch & send ACT-flagged 13F consensus buys and Form 4 insider buys once per day."""
+    alerts = collect_actionable_alerts(
+        lookback_days=int(CONFIG["actionable_alerts_lookback_days"]),
+        min_insider_usd=float(CONFIG["actionable_alerts_min_insider_usd"]),
+        min_funds_action=int(CONFIG["actionable_alerts_min_funds"]),
+    )
+    sent = 0
+
+    df_13f = alerts.get("consensus_act", pd.DataFrame())
+    if not df_13f.empty:
+        entries_13f = [
+            (
+                "ACT_13F",
+                str(r["Ticker"]),
+                f"• {r['Ticker']} ({r['Action_Reason']})",
+            )
+            for _, r in df_13f.iterrows()
+        ]
+        sent += _send_group(
+            "🟢 13F Consensus ACT Signals",
+            entries_13f,
+            state,
+            CONFIG["actionable_alerts_cooldown_hours"],
+        )
+
+    df_f4 = alerts.get("insider_act", pd.DataFrame())
+    if not df_f4.empty:
+        entries_f4 = [
+            (
+                "ACT_FORM4",
+                str(r["Ticker"]),
+                f"• {r['Ticker']} — {r.get('Insider', '')} ({r['Action_Reason']})",
+            )
+            for _, r in df_f4.iterrows()
+        ]
+        sent += _send_group(
+            "🟢 Form 4 Insider ACT Signals",
+            entries_f4,
+            state,
+            CONFIG["actionable_alerts_cooldown_hours"],
+        )
+
+    df_flow_in = alerts.get("flow_in", pd.DataFrame())
+    if not df_flow_in.empty:
+        entries_in = [
+            ("ACT_FLOW_IN", str(r["Ticker"]), f"• {r['Ticker']} ({r['Flow_Reason']})")
+            for _, r in df_flow_in.iterrows()
+        ]
+        sent += _send_group(
+            "🟢 Form 4 Net Inflow / Cluster Signals",
+            entries_in,
+            state,
+            CONFIG["actionable_alerts_cooldown_hours"],
+        )
+
+    df_flow_out = alerts.get("flow_out", pd.DataFrame())
+    if not df_flow_out.empty:
+        entries_out = [
+            ("ACT_FLOW_OUT", str(r["Ticker"]), f"• {r['Ticker']} ({r['Flow_Reason']})")
+            for _, r in df_flow_out.iterrows()
+        ]
+        sent += _send_group(
+            "🔴 Form 4 Net Outflow Warnings",
+            entries_out,
+            state,
+            CONFIG["actionable_alerts_cooldown_hours"],
+        )
+
+    df_pos = load_positions(CONFIG["csv_path"])
+    f4_entries = _entries_form4_net_flow(df_pos)
+    if f4_entries:
+        sent += _send_group(
+            "FORM 4 NET FLOW (ex-10b5-1, 30d)",
+            f4_entries,
+            state,
+            CONFIG["form4_net_flow_cooldown_hours"],
+        )
+
+    return sent
+
+
+def maybe_send_actionable_alerts() -> int:
+    """Runs once per calendar day at/after actionable_alerts_hour_ct, surviving restarts."""
+    now_ct = _now_ct()
+    if now_ct.hour < int(CONFIG["actionable_alerts_hour_ct"]):
+        return 0
+    today_iso = now_ct.date().isoformat()
+    state = load_state()
+    if state.get("_actionable_alerts_date") == today_iso:
+        return 0
+    print(f"[alerts] Running daily actionable 13F + Form 4 check (CT {now_ct:%H:%M}).")
+    sent = _run_actionable_alerts_check(state)
+    state["_actionable_alerts_date"] = today_iso
+    save_state(state)
+    return sent
+
+#=============================================== MAIN FUNCTION ========================================================
 def main() -> None:
     global _last_intraday
     print("[alerts] ================================================================")
-    print("[alerts] Starting Alert Service ---------------------------------")
+    print("[alerts] ==================== Starting Alert Service ====================")
     print(f"[alerts] Started at {_now_ct():%Y-%m-%d %H:%M:%S} CT, pid {os.getpid()}")
     print(f"[alerts] CSV: {CONFIG['csv_path']}")
     print(f"[alerts] Channels: Telegram {'configured' if telegram_configured() else 'NOT configured'}; "
@@ -1106,6 +1510,8 @@ def main() -> None:
                 _last_intraday = time.time()
 
             _run_with_watchdog(maybe_send_tqqq_signal, CONFIG["signal_timeout_seconds"], "Daily signal")
+            if wait_for_network(timeout=60):
+              _run_with_watchdog(maybe_send_actionable_alerts, 300, "Actionable alerts")
 
             now_ts = time.time()
             if now_ts - last_beat >= CONFIG["heartbeat_seconds"]:

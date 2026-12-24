@@ -24,6 +24,8 @@ from moatcheck.fetcher import FetchError
 from moatcheck.intrinsic import MethodResult
 
 from moatcheck.ml_features import compute_ml_features, predict_beat_sp500_prob, ml_score_band
+from jitta_client import compute_jitta_valuation, fetch_jitta_live, JittaLiveQuote
+from stockinvestoriq_client import StockInvestorIQQuote, fetch_stockinvestoriq_live, compute_siq_dcf_value_price
 
 warnings.filterwarnings('ignore')
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
@@ -34,6 +36,27 @@ _COLOR_HEX = {
 }
 
 _COMMON_TICKER_FIXES = {"APPL": "AAPL", "GOOL": "GOOG", "MSFTT": "MSFT", "AMZNN": "AMZN"}
+
+def _derive_starting_cf_per_share(fin) -> float | None:
+    """Best-effort FCF/share fallback from `fin` if present."""
+    for attr in ("fcf_per_share", "free_cash_flow_per_share", "owners_earnings_per_share"):
+        val = getattr(fin, attr, None)
+        if isinstance(val, (int, float)) and val > 0:
+            return float(val)
+
+    fcf = getattr(fin, "free_cash_flow", None)
+    fcf_val: float | None = None
+    if hasattr(fcf, "dropna"):
+        cleaned = fcf.dropna()
+        if not cleaned.empty:
+            fcf_val = float(cleaned.iloc[-1])
+    elif isinstance(fcf, (int, float)):
+        fcf_val = float(fcf)
+
+    shares = getattr(fin, "shares_outstanding", None)
+    if fcf_val is not None and fcf_val > 0 and isinstance(shares, (int, float)) and shares > 0:
+        return fcf_val / float(shares)
+    return None
 
 def clear_yfinance_cache(ticker: str | None = None) -> bool:
     potential_dirs = [
@@ -223,11 +246,62 @@ def render_analyzer() -> None:
         return
 
     with st.spinner(f"Fetching 10-year financials for {symbol}..."):
-        try:
+        try:        
             if st.session_state.get("valuation_ticker") != symbol:
                 st.cache_data.clear()
                 st.session_state["valuation_ticker"] = symbol
-            fin = _cached_fetch(symbol)
+
+            with st.spinner(f"Fetching 10-year financials for {symbol}..."):
+                fin = _cached_fetch(symbol)
+
+            overrides = st.session_state.setdefault("jitta_session_overrides", {})
+            siq_overrides = st.session_state.setdefault("siq_session_overrides", {})
+            if submitted:
+                overrides.pop(fin.ticker, None)
+                siq_overrides.pop(fin.ticker, None)
+
+            if submitted or st.session_state.get("jitta_quote_ticker") != fin.ticker:
+                with st.spinner(f"Fetching live Jitta quote for {fin.ticker}..."):
+                    st.session_state["jitta_live_quote"] = fetch_jitta_live(fin.ticker, fin.exchange or "")
+                    st.session_state["jitta_quote_ticker"] = fin.ticker
+
+            j_quote: JittaLiveQuote = overrides.get(fin.ticker, st.session_state["jitta_live_quote"])
+            j_val = compute_jitta_valuation(
+                jitta_price=j_quote.jitta_price,
+                offset_pct=j_quote.offset_pct,
+                is_over=j_quote.is_over,
+                live_price=fin.current_price,
+            )
+
+            if submitted or st.session_state.get("siq_quote_ticker") != fin.ticker:
+                with st.spinner(f"Fetching StockInvestorIQ valuation for {fin.ticker}..."):
+                    st.session_state["siq_live_quote"] = fetch_stockinvestoriq_live(fin.ticker, use_playwright_fallback=True,)
+                    st.session_state["siq_quote_ticker"] = fin.ticker
+
+            siq_quote: StockInvestorIQQuote = siq_overrides.get(fin.ticker, st.session_state["siq_live_quote"])
+            siq_dcf_params: dict[str, dict] = st.session_state.setdefault("siq_dcf_params", {})
+            _siq_cf0_default = _derive_starting_cf_per_share(fin) or 0.0
+            _siq_g_default = float((_cached_model_growth * 100.0) if " _cached_model_growth" in locals() else 10.0) if False else 10.0
+            siq_dcf_cfg = siq_dcf_params.setdefault(
+                fin.ticker,
+                {"cf0": _siq_cf0_default, "g": _siq_g_default, "r": 12.5, "exit_mult": 39.5, "years": 10},
+            )
+            siq_computed_dcf = compute_siq_dcf_value_price(
+                starting_cf_per_share=siq_dcf_cfg["cf0"],
+                growth_rate_pct=siq_dcf_cfg["g"],
+                discount_rate_pct=siq_dcf_cfg["r"],
+                exit_multiple=siq_dcf_cfg["exit_mult"],
+                years=int(siq_dcf_cfg["years"]),
+            )
+            if siq_quote.source == "manual_session" and siq_quote.value_price is not None:
+                siq_effective_value_price = siq_quote.value_price
+                siq_value_source = "manual_session"
+            elif siq_computed_dcf is not None:
+                siq_effective_value_price = siq_computed_dcf
+                siq_value_source = "dcf_calc"
+            else:
+                siq_effective_value_price = siq_quote.value_price
+                siq_value_source = siq_quote.source
             st.session_state["analyzing"] = False
         except Exception as e:
             st.session_state["analyzing"] = False
@@ -690,6 +764,157 @@ def render_analyzer() -> None:
     v3.metric("Current Price", _fmt_money(fin.current_price, fin.exchange, fin.ticker))
     _render_verdict_cell(v4, v_verdict, v_detail, v_color)
     _render_analyst_cell(v5, fin)
+
+    # --- Jitta Benchmark (Value Price + Over/Under) ---
+    j1, j2, j3, j4 = st.columns([1.3, 1.3, 1.2, 1.2])
+    j1.metric(
+        "Jitta Value Price",
+        _fmt_money(j_val["line_price"], fin.exchange, fin.ticker) if j_val["line_price"] is not None else "n/a",
+        help="Back-calculated from Jitta's reference price and % Over/Under Jitta Line.",
+    )
+    if j_val["live_vs_line_pct"] is not None:
+        pct = float(j_val["live_vs_line_pct"])
+        status = "Over Jitta Line" if pct >= 0 else "Under Jitta Line"
+        j2.metric("Live vs. Jitta Line", f"{abs(pct):.2f}%", delta=f"{pct:+.2f}% ({status})", delta_color="inverse")
+    else:
+        j2.metric("Live vs. Jitta Line", "n/a")
+
+    j3.metric("Jitta Score", f"{j_quote.score:.2f}" if j_quote.score is not None else "n/a")
+    with j4:
+        st.markdown(f"[Open on Jitta]({j_quote.url})")
+        with st.popover("Set Jitta values (session)"):
+            m_score = st.number_input("Score", value=float(j_quote.score or 0.0), step=0.01, key=f"j_score_{fin.ticker}")
+            m_price = st.number_input("Jitta ref price", value=float(j_quote.jitta_price or fin.current_price or 0.0), step=0.01, key=f"j_px_{fin.ticker}")
+            m_pct = st.number_input("% Over/Under Line", value=float(abs(j_quote.offset_pct or 0.0)), step=0.01, key=f"j_pct_{fin.ticker}")
+            m_dir = st.selectbox("Position", options=["Over Jitta Line", "Under Jitta Line"], index=0 if j_quote.is_over else 1, key=f"j_dir_{fin.ticker}")
+            if st.button("Apply for session", key=f"j_save_{fin.ticker}"):
+                overrides[fin.ticker] = JittaLiveQuote(
+                    score=m_score or None,
+                    jitta_price=m_price or None,
+                    offset_pct=m_pct or None,
+                    is_over=(m_dir == "Over Jitta Line"),
+                    url=j_quote.url,
+                    source="manual_session",
+                )
+                st.rerun()
+    if j_quote.source == "unavailable" and j_quote.error:
+        st.caption(f"Live Jitta fetch unavailable ({j_quote.error}) — showing n/a until overridden for this session.")
+    #---- JItta End
+
+    #---- StockInvestorIQ Start
+    s1, s2, s3 = st.columns([1.4, 1.4, 1.2])
+
+    s1.metric(
+        "StockInvestorIQ Value Price",
+        _fmt_money(siq_effective_value_price, fin.exchange, fin.ticker)
+        if siq_effective_value_price is not None
+        else "—",
+        help=(
+            "Manual session override"
+            if siq_value_source == "manual_session"
+            else f"SIQ DCF est. (g={siq_dcf_cfg['g']:.1f}%, r={siq_dcf_cfg['r']:.1f}%, "
+            f"{int(siq_dcf_cfg['years'])}y, {siq_dcf_cfg['exit_mult']:.1f}x)"
+            if siq_value_source == "dcf_calc"
+            else "No DCF inputs or session override"
+        ),
+    )
+
+    has_siq_scores = (siq_quote.value_score is not None) or (siq_quote.quality_score is not None)
+    s2.metric(
+        "SIQ IQ (Val / Qual)",
+        f"{f'{siq_quote.value_score:.0f}' if siq_quote.value_score is not None else '—'} / "
+        f"{f'{siq_quote.quality_score:.0f}' if siq_quote.quality_score is not None else '—'}"
+        if has_siq_scores
+        else "—",
+    )
+
+    with s3:
+        st.markdown(f"[Open StockInvestorIQ]({siq_quote.url})")
+        with st.popover("SIQ DCF / override (session)"):
+            cf0_in = st.number_input(
+                "Starting FCF / share",
+                min_value=0.0,
+                value=float(siq_dcf_cfg["cf0"]),
+                step=0.1,
+                key=f"siq_cf0_{fin.ticker}",
+            )
+            g_in = st.number_input(
+                "Growth rate g (%)",
+                value=float(siq_dcf_cfg["g"]),
+                step=0.5,
+                key=f"siq_g_{fin.ticker}",
+            )
+            r_in = st.number_input(
+                "Discount rate r (%)",
+                value=float(siq_dcf_cfg["r"]),
+                step=0.5,
+                key=f"siq_r_{fin.ticker}",
+            )
+            m_in = st.number_input(
+                "Exit multiple (x)",
+                min_value=0.1,
+                value=float(siq_dcf_cfg["exit_mult"]),
+                step=0.5,
+                key=f"siq_m_{fin.ticker}",
+            )
+            y_in = st.selectbox(
+                "Projection years",
+                options=[5, 10],
+                index=0 if int(siq_dcf_cfg["years"]) == 5 else 1,
+                key=f"siq_y_{fin.ticker}",
+            )
+            c_apply, c_reset = st.columns(2)
+            if c_apply.button("Apply DCF", key=f"siq_dcf_apply_{fin.ticker}"):
+                siq_dcf_params[fin.ticker] = {
+                    "cf0": cf0_in,
+                    "g": g_in,
+                    "r": r_in,
+                    "exit_mult": m_in,
+                    "years": int(y_in),
+                }
+                siq_overrides.pop(fin.ticker, None)
+                st.rerun()
+            if c_reset.button("Reset", key=f"siq_dcf_reset_{fin.ticker}"):
+                siq_dcf_params.pop(fin.ticker, None)
+                siq_overrides.pop(fin.ticker, None)
+                st.rerun()
+
+            st.divider()
+            m_val = st.number_input(
+                "Hard Value Price override",
+                min_value=0.0,
+                value=float(siq_quote.value_price or 0.0) if siq_quote.source == "manual_session" else 0.0,
+                step=0.01,
+                key=f"siq_val_{fin.ticker}",
+            )
+            if st.button("Apply for session", key=f"siq_save_{fin.ticker}"):
+                siq_overrides[fin.ticker] = StockInvestorIQQuote(
+                    value_price=m_val if m_val > 0 else None,
+                    mos_price=None,
+                    quality_score=siq_quote.quality_score,
+                    value_score=siq_quote.value_score,
+                    url=siq_quote.url,
+                    source="manual_session",
+                )
+                st.rerun()
+
+    if siq_value_source == "dcf_calc":
+        _n = int(siq_dcf_cfg["years"])
+        _cf0 = float(siq_dcf_cfg["cf0"])
+        _g = float(siq_dcf_cfg["g"])
+        _r = float(siq_dcf_cfg["r"])
+        _m = float(siq_dcf_cfg["exit_mult"])
+        st.caption(
+            f"SIQ DCF est. ({_g:.1f}% g, {_r:.1f}% r, {_n}y, {_m:.1f}x) · "
+            f"Formula: Σ CF_t/(1+r)^t + (M·CF_{_n})/(1+r)^{_n} "
+            f"[CF₀={_cf0:.2f}, g={_g:.1f}%, r={_r:.1f}%, M={_m:.1f}x] · "
+            f"Live scores ({siq_quote.source})"
+        )
+    elif siq_value_source == "manual_session":
+        st.caption(f"Manual session SIQ override · Live scores ({siq_quote.source})")
+    elif siq_quote.source == "unavailable" and siq_quote.error not in (None, "spa_shell_only", "playwright_not_installed"):
+        st.caption(f"StockInvestorIQ fetch note: {siq_quote.error}")
+    #---- StockInvestorIQ End
 
     st.session_state.setdefault("valuation_discount_rate", 0.15)
     st.session_state.setdefault("valuation_mos_pct", 50)

@@ -50,15 +50,6 @@ def _ensure_price(fin, ticker: str):
     except Exception as e:
          debug_log.warning("COMBINED_ENSURE_PRICE_ERR ticker=%s err=%r", ticker, e)
 
-    if resolved_px is None:
-        try:
-            from data_provider import get_live_prices
-            live = get_live_prices([ticker]).get(ticker.upper())
-            debug_log.info("COMBINED_SAVE LIVE_PRICE ticker=%s live=%s", ticker, live)
-            if live and live[0] > 0:
-                resolved_px = float(live[0])
-        except Exception:
-            resolved_px = None
 
     if resolved_px is not None:
         return replace(fin, current_price=resolved_px)
@@ -151,7 +142,7 @@ def _analyst_fields(info: dict) -> dict:
     }
 
 
-_YAHOO_SLOTS = threading.BoundedSemaphore(10)   # max concurrent Yahoo `info` calls per process
+_YAHOO_SLOTS = threading.BoundedSemaphore(2)   # max concurrent Yahoo `info` calls per process
 
 
 def _num(v):

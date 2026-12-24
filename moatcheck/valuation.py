@@ -738,7 +738,7 @@ def analyze_ticker_safe(
         future_eps=future_eps,
         future_price=future_price,
         discount_rate_used=discount_rate,
-        horizon_years=10,
+        horizon_years=(5 if str(time_horizon).startswith('5') else 10),
         current_eps=raw_eps,
         details=_details,
         fin=fin,
