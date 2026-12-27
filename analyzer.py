@@ -24,8 +24,8 @@ from moatcheck.fetcher import FetchError
 from moatcheck.intrinsic import MethodResult
 
 from moatcheck.ml_features import compute_ml_features, predict_beat_sp500_prob, ml_score_band
-from jitta_client import compute_jitta_valuation, fetch_jitta_live, JittaLiveQuote
-from stockinvestoriq_client import StockInvestorIQQuote, fetch_stockinvestoriq_live, compute_siq_dcf_value_price
+from jitta_client import compute_jitta_valuation, fetch_jitta_live, JittaLiveQuote, compute_jitta_mos_and_verdict
+from stockinvestoriq_client import StockInvestorIQQuote, fetch_stockinvestoriq_live, compute_siq_dcf_value_price, _format_reverse_dcf_note, compute_siq_mos_and_verdict
 
 warnings.filterwarnings('ignore')
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
@@ -186,6 +186,39 @@ def render_etf_dashboard(symbol: str, yft) -> None:
     _ytd = _as_fraction(info.get("ytdReturn"), is_percent=True)
     m6.metric("YTD Return", f"{_ytd * 100:+.1f}%" if _ytd is not None else "n/a")
 
+def _render_value_diff_pill(
+    current_price: float | None,
+    value_price: float | None,
+    label: str,
+    *,
+    margin_top: str = "-0.35rem",
+    margin_bottom: str = "0.5rem",
+) -> None:
+    if value_price is None or not current_price or current_price <= 0 or value_price <= 0:
+        return
+
+    diff_pct = ((current_price - value_price) / value_price) * 100.0
+    if diff_pct > 0:
+        badge_bg = "rgba(239, 68, 68, 0.15)"
+        badge_color = "#f87171"
+        badge_text = f"Current price is {abs(diff_pct):.2f}% above {label}"
+    elif diff_pct < 0:
+        badge_bg = "rgba(34, 197, 94, 0.15)"
+        badge_color = "#4ade80"
+        badge_text = f"Current price is {abs(diff_pct):.2f}% below {label}"
+    else:
+        badge_bg = "rgba(148, 163, 184, 0.15)"
+        badge_color = "#cbd5e1"
+        badge_text = f"Current price is at {label}"
+
+    st.markdown(
+        f"<div style='margin-top:{margin_top}; margin-bottom:{margin_bottom};'>"
+        f"<span style='display:inline-block; padding:2px 8px; border-radius:999px; "
+        f"font-size:0.78rem; font-weight:600; background:{badge_bg}; color:{badge_color};'>"
+        f"{badge_text}</span></div>",
+        unsafe_allow_html=True,
+    )
+
 def render_analyzer() -> None:
     st.markdown('<h2 style="margin-bottom: 0.25rem;">🔍 Stock Analyzer <span style="font-size: 0.95rem; font-weight: 500; color: #4CAF50; letter-spacing: 0.03em;">— Separating Wonderful Businesses from the Merely Good</span></h2>', unsafe_allow_html=True)
     st.caption("Enter a US-listed ticker (e.g. AAPL, AMZN, KO, NVDA) or an Indian ticker (e.g. RELIANCE, TCS). Results cover 5 key growth rates, five valuation methods, plus Buffett-style health checks.")
@@ -312,6 +345,16 @@ def render_analyzer() -> None:
                     st.rerun()
             return
 
+    if siq_effective_value_price is None:
+                print(
+                    f"[SIQ] {fin.ticker} | NO value price | "
+                    f"quote_val={siq_quote.value_price} | "
+                    f"dcf_val={siq_computed_dcf} | "
+                    f"cf0={siq_dcf_cfg.get('cf0')} | "
+                    f"source={siq_quote.source} | "
+                    f"error={siq_quote.error!r} | "
+                    f"scores=({siq_quote.value_score}, {siq_quote.quality_score})"
+                )
     st.subheader(f"{fin.company_name} ({fin.ticker})")
     
     if fin.company_summary or fin.company_sector or fin.company_industry or fin.company_country:
@@ -531,7 +574,11 @@ def render_analyzer() -> None:
     def _render_verdict_cell(col, verdict: str, detail: str, color: str) -> None:
         tip_raw = _VERDICT_TOOLTIPS.get(verdict, _VERDICT_TOOLTIPS["Unknown"])
         tip = tip_raw.replace('"', "&quot;")
-        col.markdown(f'<div style="color: rgba(250,250,250,0.6); font-size: 0.875rem;">Verdict <span title="{tip}" style="cursor: help; color: #4CAF50; margin-left: 4px; font-size: 0.9rem;">&#9432;</span></div><div style="font-size: 2.0rem; font-weight: 400; line-height: 1.2; color: {_COLOR_HEX[color]};">{verdict}</div><div style="font-size: 0.72rem; color: #9aa0a6; line-height: 1.3; margin-top: 0.2rem;">{detail}</div>', unsafe_allow_html=True)
+        _resolved_color = (
+            _COLOR_HEX.get(color)
+            if isinstance(color, str) and color in _COLOR_HEX
+            else (color if isinstance(color, str) and color.startswith("#") else "#9aa0a6"))        
+        col.markdown(f'<div style="color: rgba(250,250,250,0.6); font-size: 0.875rem;">Verdict <span title="{tip}" style="cursor: help; color: #4CAF50; margin-left: 4px; font-size: 0.9rem;">&#9432;</span></div><div style="font-size: 2.0rem; font-weight: 400; line-height: 1.2; color: {_resolved_color};">{verdict}</div><div style="font-size: 0.72rem; color: #9aa0a6; line-height: 1.3; margin-top: 0.2rem;">{detail}</div>', unsafe_allow_html=True)
 
     _analysis_res = locals().get("_res")
     if _analysis_res is not None:
@@ -723,282 +770,329 @@ def render_analyzer() -> None:
         """, unsafe_allow_html=True)
 
     st.markdown("### Valuation")
-    v1, v2, v3, v4, v5 = st.columns(5)
-    v1.metric("Value Price / Intrinsic Value", _fmt_money(val.value_price, fin.exchange, fin.ticker) if val else "n/a")
-    if val:
-        _calc_mode = st.session_state.get("valuation_calculated_mode") or ""
-        _is_custom = (selected_growth_mode == "Custom") or (_calc_mode == "Custom")
-        _src_label = {
-            _MODEL_MODE: "model",
-            "Value conservative": "conservative",
-            "Custom": "custom",
-            "Big 5 EPS growth": "Big 5 EPS",
-            "Analyst 5Y growth": "analyst",
-        }.get("Custom" if _is_custom else _calc_mode, val.growth_source)
-
-        _raw_g = val.growth_rate
-        _src_text = val.growth_source or _calc_mode
-        if _is_custom:
-            _effective_g = _raw_g
-            _cap_note = ""
-        elif _raw_g > 0.40 + 1e-6 and ("capped" in _src_text.lower() or "runway check" in _src_text.lower()):
-            _effective_g = 0.40
-            _cap_note = f" (capped from {_raw_g * 100:.1f}%)"
-        else:
-            _effective_g = _raw_g
-            _cap_note = ""
-
-        v1.markdown(
-            f'<div style="font-size:0.850rem; color:#ACE1AF; white-space:nowrap; overflow:visible;">'
-            f'Growth used: {_effective_g * 100:.1f}%{_cap_note} ({_src_label})'
-            f'</div>',
-            unsafe_allow_html=True,
-        )
-    # Show a clear info banner if the Median fallback was triggered
-    _g_src = getattr(val, "growth_source", "") if val else ""
-    if _g_src == "Runway Check (Negative EPS -> Median)":
-        st.info("ℹ️ **Negative Current EPS Detected:** Because this company has negative current earnings, the app bypassed the 10-year EPS compounding model and used a median of **Cash Flow (DCF) and Buffett DCF** models instead.")
-    elif _g_src.startswith("Runway Check"):
-        st.info("ℹ️ **Non-Positive Growth Rate Selected:** Because the selected growth rate is 0% or negative, the app bypassed the 10-year EPS compounding model and used a median of **Cash Flow (DCF) and Buffett DCF** models instead.")
-    v2.metric("Margin of Safety (MOS) Buy Price", _fmt_money(val.mos_price, fin.exchange, fin.ticker) if val else "n/a")
-    v3.metric("Current Price", _fmt_money(fin.current_price, fin.exchange, fin.ticker))
-    _render_verdict_cell(v4, v_verdict, v_detail, v_color)
-    _render_analyst_cell(v5, fin)
-
-    # --- Jitta Benchmark (Value Price + Over/Under) ---
-    j1, j2, j3, j4 = st.columns([1.3, 1.3, 1.2, 1.2])
-    j1.metric(
-        "Jitta Value Price",
-        _fmt_money(j_val["line_price"], fin.exchange, fin.ticker) if j_val["line_price"] is not None else "n/a",
-        help="Back-calculated from Jitta's reference price and % Over/Under Jitta Line.",
-    )
-    if j_val["live_vs_line_pct"] is not None:
-        pct = float(j_val["live_vs_line_pct"])
-        status = "Over Jitta Line" if pct >= 0 else "Under Jitta Line"
-        j2.metric("Live vs. Jitta Line", f"{abs(pct):.2f}%", delta=f"{pct:+.2f}% ({status})", delta_color="inverse")
-    else:
-        j2.metric("Live vs. Jitta Line", "n/a")
-
-    j3.metric("Jitta Score", f"{j_quote.score:.2f}" if j_quote.score is not None else "n/a")
-    with j4:
-        st.markdown(f"[Open on Jitta]({j_quote.url})")
-        with st.popover("Set Jitta values (session)"):
-            m_score = st.number_input("Score", value=float(j_quote.score or 0.0), step=0.01, key=f"j_score_{fin.ticker}")
-            m_price = st.number_input("Jitta ref price", value=float(j_quote.jitta_price or fin.current_price or 0.0), step=0.01, key=f"j_px_{fin.ticker}")
-            m_pct = st.number_input("% Over/Under Line", value=float(abs(j_quote.offset_pct or 0.0)), step=0.01, key=f"j_pct_{fin.ticker}")
-            m_dir = st.selectbox("Position", options=["Over Jitta Line", "Under Jitta Line"], index=0 if j_quote.is_over else 1, key=f"j_dir_{fin.ticker}")
-            if st.button("Apply for session", key=f"j_save_{fin.ticker}"):
-                overrides[fin.ticker] = JittaLiveQuote(
-                    score=m_score or None,
-                    jitta_price=m_price or None,
-                    offset_pct=m_pct or None,
-                    is_over=(m_dir == "Over Jitta Line"),
-                    url=j_quote.url,
-                    source="manual_session",
-                )
-                st.rerun()
-    if j_quote.source == "unavailable" and j_quote.error:
-        st.caption(f"Live Jitta fetch unavailable ({j_quote.error}) — showing n/a until overridden for this session.")
-    #---- JItta End
-
-    #---- StockInvestorIQ Start
-    s1, s2, s3 = st.columns([1.4, 1.4, 1.2])
-
-    s1.metric(
-        "StockInvestorIQ Value Price",
-        _fmt_money(siq_effective_value_price, fin.exchange, fin.ticker)
-        if siq_effective_value_price is not None
-        else "—",
-        help=(
-            "Manual session override"
-            if siq_value_source == "manual_session"
-            else f"SIQ DCF est. (g={siq_dcf_cfg['g']:.1f}%, r={siq_dcf_cfg['r']:.1f}%, "
-            f"{int(siq_dcf_cfg['years'])}y, {siq_dcf_cfg['exit_mult']:.1f}x)"
-            if siq_value_source == "dcf_calc"
-            else "No DCF inputs or session override"
-        ),
-    )
-
-    has_siq_scores = (siq_quote.value_score is not None) or (siq_quote.quality_score is not None)
-    s2.metric(
-        "SIQ IQ (Val / Qual)",
-        f"{f'{siq_quote.value_score:.0f}' if siq_quote.value_score is not None else '—'} / "
-        f"{f'{siq_quote.quality_score:.0f}' if siq_quote.quality_score is not None else '—'}"
-        if has_siq_scores
-        else "—",
-    )
-
-    with s3:
-        st.markdown(f"[Open StockInvestorIQ]({siq_quote.url})")
-        with st.popover("SIQ DCF / override (session)"):
-            cf0_in = st.number_input(
-                "Starting FCF / share",
-                min_value=0.0,
-                value=float(siq_dcf_cfg["cf0"]),
-                step=0.1,
-                key=f"siq_cf0_{fin.ticker}",
-            )
-            g_in = st.number_input(
-                "Growth rate g (%)",
-                value=float(siq_dcf_cfg["g"]),
-                step=0.5,
-                key=f"siq_g_{fin.ticker}",
-            )
-            r_in = st.number_input(
-                "Discount rate r (%)",
-                value=float(siq_dcf_cfg["r"]),
-                step=0.5,
-                key=f"siq_r_{fin.ticker}",
-            )
-            m_in = st.number_input(
-                "Exit multiple (x)",
-                min_value=0.1,
-                value=float(siq_dcf_cfg["exit_mult"]),
-                step=0.5,
-                key=f"siq_m_{fin.ticker}",
-            )
-            y_in = st.selectbox(
-                "Projection years",
-                options=[5, 10],
-                index=0 if int(siq_dcf_cfg["years"]) == 5 else 1,
-                key=f"siq_y_{fin.ticker}",
-            )
-            c_apply, c_reset = st.columns(2)
-            if c_apply.button("Apply DCF", key=f"siq_dcf_apply_{fin.ticker}"):
-                siq_dcf_params[fin.ticker] = {
-                    "cf0": cf0_in,
-                    "g": g_in,
-                    "r": r_in,
-                    "exit_mult": m_in,
-                    "years": int(y_in),
-                }
-                siq_overrides.pop(fin.ticker, None)
-                st.rerun()
-            if c_reset.button("Reset", key=f"siq_dcf_reset_{fin.ticker}"):
-                siq_dcf_params.pop(fin.ticker, None)
-                siq_overrides.pop(fin.ticker, None)
-                st.rerun()
-
-            st.divider()
-            m_val = st.number_input(
-                "Hard Value Price override",
-                min_value=0.0,
-                value=float(siq_quote.value_price or 0.0) if siq_quote.source == "manual_session" else 0.0,
-                step=0.01,
-                key=f"siq_val_{fin.ticker}",
-            )
-            if st.button("Apply for session", key=f"siq_save_{fin.ticker}"):
-                siq_overrides[fin.ticker] = StockInvestorIQQuote(
-                    value_price=m_val if m_val > 0 else None,
-                    mos_price=None,
-                    quality_score=siq_quote.quality_score,
-                    value_score=siq_quote.value_score,
-                    url=siq_quote.url,
-                    source="manual_session",
-                )
-                st.rerun()
-
-    if siq_value_source == "dcf_calc":
-        _n = int(siq_dcf_cfg["years"])
-        _cf0 = float(siq_dcf_cfg["cf0"])
-        _g = float(siq_dcf_cfg["g"])
-        _r = float(siq_dcf_cfg["r"])
-        _m = float(siq_dcf_cfg["exit_mult"])
-        st.caption(
-            f"SIQ DCF est. ({_g:.1f}% g, {_r:.1f}% r, {_n}y, {_m:.1f}x) · "
-            f"Formula: Σ CF_t/(1+r)^t + (M·CF_{_n})/(1+r)^{_n} "
-            f"[CF₀={_cf0:.2f}, g={_g:.1f}%, r={_r:.1f}%, M={_m:.1f}x] · "
-            f"Live scores ({siq_quote.source})"
-        )
-    elif siq_value_source == "manual_session":
-        st.caption(f"Manual session SIQ override · Live scores ({siq_quote.source})")
-    elif siq_quote.source == "unavailable" and siq_quote.error not in (None, "spa_shell_only", "playwright_not_installed"):
-        st.caption(f"StockInvestorIQ fetch note: {siq_quote.error}")
-    #---- StockInvestorIQ End
-
     st.session_state.setdefault("valuation_discount_rate", 0.15)
     st.session_state.setdefault("valuation_mos_pct", 50)
 
-    growth_group_col, _ = st.columns([4, 1])
-    with growth_group_col:
-        st.markdown("<div style='font-size: 0.900rem; margin-bottom: 0.25rem;'>Growth source - Try your own custom rate below and hit RE-VALUATE to apply it. If you choose custom, input your custom rate in the input field.</div><br>", unsafe_allow_html=True)
+    col_model, col_jitta, col_siq = st.columns([1.55, 1.0, 1.05], gap="medium")
 
-        # Single Row: All radio options + Custom Input + % + Button
-        col_radio, col_input, col_pct, col_btn = st.columns(
-            [4.2, 1.1, 0.25, 1.2],
-            vertical_alignment="center"
-        )
-        st.markdown("""<style>div[role="radiogroup"] label p {font-size: 1.05rem !important;}</style>""", unsafe_allow_html=True)
-        with col_radio:
+    curr_price = getattr(fin, "current_price", None)
+
+    # ============================================================
+    # COLUMN 1: Your Model (Rule #1 / Intrinsic Value + Controls)
+    # ============================================================
+    with col_model:
+        with st.container(border=True):
+            st.markdown("#### Your Model (Rule #1)")
+
+            _growth_sub = ""
+            if val:
+                _calc_mode = st.session_state.get("valuation_calculated_mode") or ""
+                _is_custom = (selected_growth_mode == "Custom") or (_calc_mode == "Custom")
+                _src_label = {
+                    _MODEL_MODE: "model",
+                    "Value conservative": "conservative",
+                    "Custom": "custom",
+                    "Big 5 EPS growth": "Big 5 EPS",
+                    "Analyst 5Y growth": "analyst",
+                }.get("Custom" if _is_custom else _calc_mode, val.growth_source)
+
+                _raw_g = val.growth_rate
+                _src_text = val.growth_source or _calc_mode
+                if _is_custom:
+                    _effective_g = _raw_g
+                    _cap_note = ""
+                elif _raw_g > 0.40 + 1e-6 and ("capped" in _src_text.lower() or "runway check" in _src_text.lower()):
+                    _effective_g = 0.40
+                    _cap_note = f" (capped from {_raw_g * 100:.1f}%)"
+                else:
+                    _effective_g = _raw_g
+                    _cap_note = ""
+                _growth_sub = f"Growth used: {_effective_g * 100:.1f}%{_cap_note} ({_src_label})"
+
+            m1, m2 = st.columns(2)
+            with m1:
+                st.markdown(
+                    _metric_html(
+                        "Value Price",
+                        _fmt_money(val.value_price, fin.exchange, fin.ticker) if val else "n/a",
+                    ),
+                    unsafe_allow_html=True,
+                )
+                _render_value_diff_pill(
+                    curr_price,
+                    val.value_price if val else None,
+                    "Model Value",
+                )
+            m2.metric(
+                "MOS Buy Price",
+                _fmt_money(val.mos_price, fin.exchange, fin.ticker) if val else "n/a",
+            )
+
+            m3, m4, m5 = st.columns(3)
+            m3.metric("Current Price", _fmt_money(fin.current_price, fin.exchange, fin.ticker))
+            _render_verdict_cell(m4, v_verdict, v_detail, v_color)
+            _render_analyst_cell(m5, fin)
+
+            _g_src = getattr(val, "growth_source", "") if val else ""
+            if _g_src == "Runway Check (Negative EPS -> Median)":
+                st.info("Negative EPS detected — using median of Cash Flow (DCF) and Buffett DCF.")
+            elif _g_src.startswith("Runway Check"):
+                st.info("Non-positive growth rate — using median of Cash Flow (DCF) and Buffett DCF.")
+
+            st.divider()
+            if _growth_sub:
+                st.markdown(
+                    f"<div style='font-size: 0.80rem; color: #ACE1AF; margin-bottom: 0.15rem;'>{_growth_sub}</div>",
+                    unsafe_allow_html=True,
+                )
+            st.markdown(
+                "<div style='font-size: 0.85rem; color: #9aa0a6; margin-bottom: 0.25rem;'>Growth source & custom options</div>",
+                unsafe_allow_html=True,
+            )
+            
+            st.markdown("<div style='font-size: 0.85rem; color: #9aa0a6; margin-bottom: 0.25rem;'>Growth source & custom options</div>", unsafe_allow_html=True)
+
             selected_growth_mode = st.radio(
                 "Growth source",
                 options=mode_options,
-                horizontal=True,
+                horizontal=False,
                 format_func=_valuation_growth_rate_label,
                 key="valuation_growth_mode",
                 label_visibility="collapsed",
             )
 
-        with col_input:
-            st.number_input(
-                "Custom %",
-                value=10,
-                key="custom_growth_rate",
-                min_value=1,
-                max_value=500,
-                step=1,
-                format="%d",
-                disabled=(selected_growth_mode != "Custom"),
-                label_visibility="collapsed",
+            c_inp, c_pct, c_btn = st.columns([1.2, 0.25, 1.3], vertical_alignment="center")
+            with c_inp:
+                st.number_input(
+                    "Custom %",
+                    value=10,
+                    key="custom_growth_rate",
+                    min_value=1,
+                    max_value=500,
+                    step=1,
+                    format="%d",
+                    disabled=(selected_growth_mode != "Custom"),
+                    label_visibility="collapsed",
+                )
+            with c_pct:
+                pct_color = "#A3B899" if selected_growth_mode == "Custom" else "#9aa0a6"
+                st.markdown(f"<div style='font-size: 0.875rem; color: {pct_color};'>%</div>", unsafe_allow_html=True)
+            with c_btn:
+                revalue_button = st.button(
+                    "RE-VALUATE",
+                    key="revaluate_btn",
+                    help="Recalculate with selected growth rate, discount rate, and margin of safety",
+                    use_container_width=True,
+                )
+
+            discount_options = [0.15, 0.10]
+            _prev_disc = st.session_state.get("valuation_discount_rate", 0.15)
+            if _prev_disc not in discount_options:
+                _prev_disc = 0.15
+            _prev_mos_pct = int(st.session_state.get("valuation_mos_pct", 50))
+
+            c_disc, c_mos = st.columns([1.1, 1.4], vertical_alignment="center")
+            with c_disc:
+                selected_discount = st.selectbox(
+                    "Discount rate",
+                    options=discount_options,
+                    index=discount_options.index(_prev_disc),
+                    format_func=lambda r: {0.15: "15% (Rule #1)", 0.10: "10% (Buffett)"}.get(r, f"{r * 100:.0f}%"),
+                    key="valuation_discount_select",
+                )
+            with c_mos:
+                selected_mos_pct = st.slider(
+                    "Margin of Safety (%)",
+                    min_value=10,
+                    max_value=75,
+                    value=_prev_mos_pct,
+                    step=5,
+                    key="valuation_mos_slider",
+                )
+
+    # ============================================================
+    # COLUMN 2: Jitta
+    # ============================================================
+    with col_jitta:
+        with st.container(border=True):
+            st.markdown("#### Jitta")
+
+            j_mos_price, j_verdict, j_v_detail, j_v_color = compute_jitta_mos_and_verdict(
+                current_price=curr_price,
+                jitta_line_price=j_val.get("line_price"),
+                jitta_score=j_quote.score,
+                mos_pct=0.50,
             )
 
-        with col_pct:
-            pct_color = "#A3B899" if selected_growth_mode == "Custom" else "#9aa0a6"
-            st.markdown(
-                f"<div style='font-size: 0.875rem; color: {pct_color};'>%</div>",
-                unsafe_allow_html=True,
+            jm1, jm2 = st.columns(2)
+            with jm1:
+                st.markdown(
+                    _metric_html("Jitta Value Price", _fmt_money(j_val["line_price"], fin.exchange, fin.ticker)
+                        if j_val["line_price"] is not None
+                        else "n/a",
+                        help_text="Back-calculated from Jitta's reference price and % Over/Under Jitta Line.",
+                    ),
+                    unsafe_allow_html=True,
+                )
+                _render_value_diff_pill(curr_price, j_val.get("line_price"), "Jitta Value")
+            jm2.metric(
+                "MOS Buy Price",
+                _fmt_money(j_mos_price, fin.exchange, fin.ticker) if j_mos_price is not None else "n/a",
             )
 
-        with col_btn:
-            revalue_button = st.button(
-                "RE-VALUATE",
-                key="revaluate_btn",
-                help="Recalculate with selected growth rate, discount rate, and margin of safety",
+            jm3, jm4 = st.columns(2)
+            _render_verdict_cell(jm3, j_verdict, j_v_detail, j_v_color)
+            jm4.metric("Jitta Score", f"{j_quote.score:.2f}" if j_quote.score is not None else "n/a")
+
+            if j_val["live_vs_line_pct"] is not None:
+                pct = float(j_val["live_vs_line_pct"])
+                status = "Over Jitta Line" if pct >= 0 else "Under Jitta Line"
+                st.metric("Live vs. Jitta Line", f"{abs(pct):.2f}%", delta=f"{pct:+.2f}% ({status})", delta_color="inverse")
+            else:
+                st.metric("Live vs. Jitta Line", "n/a")
+
+            st.divider()
+            st.markdown(f"[Open on Jitta]({j_quote.url})")
+            with st.popover("Set Jitta values (session)", use_container_width=True):
+                m_score = st.number_input("Score", value=float(j_quote.score or 0.0), step=0.01, key=f"j_score_{fin.ticker}")
+                m_price = st.number_input("Jitta ref price", value=float(j_quote.jitta_price or fin.current_price or 0.0), step=0.01, key=f"j_px_{fin.ticker}")
+                m_pct = st.number_input("% Over/Under Line", value=float(abs(j_quote.offset_pct or 0.0)), step=0.01, key=f"j_pct_{fin.ticker}")
+                m_dir = st.selectbox("Position", options=["Over Jitta Line", "Under Jitta Line"], index=0 if j_quote.is_over else 1, key=f"j_dir_{fin.ticker}")
+                if st.button("Apply for session", key=f"j_save_{fin.ticker}"):
+                    overrides[fin.ticker] = JittaLiveQuote(
+                        score=m_score or None,
+                        jitta_price=m_price or None,
+                        offset_pct=m_pct or None,
+                        is_over=(m_dir == "Over Jitta Line"),
+                        url=j_quote.url,
+                        source="manual_session",
+                    )
+                    st.rerun()
+
+            if j_quote.source == "unavailable" and j_quote.error:
+                st.caption(f"Live fetch unavailable ({j_quote.error})")
+
+    # ============================================================
+    # COLUMN 3: StockInvestorIQ
+    # ============================================================
+    with col_siq:
+        with st.container(border=True):
+            st.markdown("#### StockInvestorIQ")
+
+            s_mos_price, s_verdict, s_v_detail, s_v_color = compute_siq_mos_and_verdict(
+                current_price=curr_price,
+                siq_value_price=siq_effective_value_price,
+                value_score=siq_quote.value_score,
+                quality_score=siq_quote.quality_score,
+                mos_pct=0.50,
             )
 
-        selected_growth_mode = st.session_state.get("valuation_growth_mode", mode_options[0])
-
-        # Second Row inside Valuation controls: Discount rate + Margin of Safety slider
-        discount_options = [0.15, 0.10]
-        _prev_disc = st.session_state.get("valuation_discount_rate", 0.15)
-        if _prev_disc not in discount_options:
-            _prev_disc = 0.15
-
-        _prev_mos_pct = int(st.session_state.get("valuation_mos_pct", 50))
-
-        col_disc, col_mos, _ = st.columns([1.4, 2.6, 2.75], vertical_alignment="center")
-        with col_disc:
-            _DISCOUNT_LABELS = {
-                0.15: "15% (Rule #1)",
-                0.10: "10% (Buffett)",
-            }
-            selected_discount = st.selectbox(
-                "Discount rate",
-                options=discount_options,
-                index=discount_options.index(_prev_disc),
-                format_func=lambda r: _DISCOUNT_LABELS.get(r, f"{r * 100:.0f}%"), 
-                key="valuation_discount_select",
-            )
-        with col_mos:
-            selected_mos_pct = st.slider(
-                "Margin of Safety (%)",
-                min_value=10,
-                max_value=75,
-                value=_prev_mos_pct,
-                step=5,
-                key="valuation_mos_slider",
+            sm1, sm2 = st.columns(2)
+            with sm1:
+                st.markdown(
+                    _metric_html(
+                        "SIQ Value Price",
+                        _fmt_money(siq_effective_value_price, fin.exchange, fin.ticker)
+                        if siq_effective_value_price is not None
+                        else "—",
+                        help_text=(
+                            "Manual session override"
+                            if siq_value_source == "manual_session"
+                            else f"SIQ DCF est. (g={siq_dcf_cfg['g']:.1f}%, r={siq_dcf_cfg['r']:.1f}%, "
+                            f"{int(siq_dcf_cfg['years'])}y, {siq_dcf_cfg['exit_mult']:.1f}x)"
+                            if siq_value_source == "dcf_calc"
+                            else "No DCF inputs or session override"
+                        ),
+                    ),
+                    unsafe_allow_html=True,
+                )
+                _render_value_diff_pill(curr_price, siq_effective_value_price, "SIQ Value")
+            sm2.metric(
+                "MOS Buy Price",
+                _fmt_money(s_mos_price, fin.exchange, fin.ticker) if s_mos_price is not None else "—",
             )
 
+            if siq_effective_value_price is None and siq_dcf_cfg.get("cf0", 0.0) <= 0:
+                st.caption(
+                    f"SIQ DCF: N/A for {fin.ticker} (negative or missing FCF/share "
+                    f"[CF₀={siq_dcf_cfg.get('cf0', 0.0):.2f}]) · Live ({siq_quote.source})"
+                )
+
+            sm3, sm4 = st.columns(2)
+            _render_verdict_cell(sm3, s_verdict, s_v_detail, s_v_color)
+            has_siq_scores = (siq_quote.value_score is not None) or (siq_quote.quality_score is not None)
+            sm4.metric(
+                "SIQ IQ (Val / Qual)",
+                f"{f'{siq_quote.value_score:.0f}' if siq_quote.value_score is not None else '—'} / "
+                f"{f'{siq_quote.quality_score:.0f}' if siq_quote.quality_score is not None else '—'}"
+                if has_siq_scores
+                else "—",
+            )
+
+            st.divider()
+            st.markdown(f"[Open StockInvestorIQ]({siq_quote.url})")
+            with st.popover("SIQ DCF / override (session)", use_container_width=True):
+                cf0_in = st.number_input("Starting FCF / share", min_value=0.0, value=float(siq_dcf_cfg["cf0"]), step=0.1, key=f"siq_cf0_{fin.ticker}")
+                g_in = st.number_input("Growth rate g (%)", value=float(siq_dcf_cfg["g"]), step=0.5, key=f"siq_g_{fin.ticker}")
+                r_in = st.number_input("Discount rate r (%)", value=float(siq_dcf_cfg["r"]), step=0.5, key=f"siq_r_{fin.ticker}")
+                m_in = st.number_input("Exit multiple (x)", min_value=0.1, value=float(siq_dcf_cfg["exit_mult"]), step=0.5, key=f"siq_m_{fin.ticker}")
+                y_in = st.selectbox("Projection years", options=[5, 10], index=0 if int(siq_dcf_cfg["years"]) == 5 else 1, key=f"siq_y_{fin.ticker}")
+
+                c_apply, c_reset = st.columns(2)
+                if c_apply.button("Apply DCF", key=f"siq_dcf_apply_{fin.ticker}"):
+                    siq_dcf_params[fin.ticker] = {"cf0": cf0_in, "g": g_in, "r": r_in, "exit_mult": m_in, "years": int(y_in)}
+                    siq_overrides.pop(fin.ticker, None)
+                    st.rerun()
+                if c_reset.button("Reset", key=f"siq_dcf_reset_{fin.ticker}"):
+                    siq_dcf_params.pop(fin.ticker, None)
+                    siq_overrides.pop(fin.ticker, None)
+                    st.rerun()
+
+                st.divider()
+                m_val = st.number_input(
+                    "Hard Value Price override",
+                    min_value=0.0,
+                    value=float(siq_quote.value_price or 0.0) if siq_quote.source == "manual_session" else 0.0,
+                    step=0.01,
+                    key=f"siq_val_{fin.ticker}",
+                )
+                if st.button("Apply for session", key=f"siq_save_{fin.ticker}"):
+                    siq_overrides[fin.ticker] = StockInvestorIQQuote(
+                        value_price=m_val if m_val > 0 else None,
+                        mos_price=None,
+                        quality_score=siq_quote.quality_score,
+                        value_score=siq_quote.value_score,
+                        url=siq_quote.url,
+                        source="manual_session",
+                    )
+                    st.rerun()
+
+            if siq_value_source == "dcf_calc":
+                _n = int(siq_dcf_cfg["years"])
+                _cf0 = float(siq_dcf_cfg["cf0"])
+                _g = float(siq_dcf_cfg["g"])
+                _r = float(siq_dcf_cfg["r"])
+                _m = float(siq_dcf_cfg["exit_mult"])
+                st.caption(
+                    f"SIQ DCF est. ({_g:.1f}% g, {_r:.1f}% r, {_n}y, {_m:.1f}x)\n"
+                    f"Formula: Σ CF_t/(1+r)^t + (M·CF_{_n})/(1+r)^{_n} "
+                    f"[CF₀={_cf0:.2f}] · Live ({siq_quote.source})"
+                )
+                reverse_dcf_note = _format_reverse_dcf_note(
+                    ticker=fin.ticker,
+                    current_price=curr_price,
+                    cf0=siq_dcf_cfg.get("cf0"),
+                    r_pct=float(siq_dcf_cfg.get("r", 12.5)),
+                    years=int(siq_dcf_cfg.get("years", 10)),
+                    exit_mult=float(siq_dcf_cfg.get("exit_mult", 39.5)),
+                )
+                st.caption(reverse_dcf_note)
+            elif siq_value_source == "manual_session":
+                st.caption(f"Manual session override · Live ({siq_quote.source})")
+            elif siq_quote.source == "unavailable" and siq_quote.error not in (None, "spa_shell_only", "playwright_not_installed"):
+                st.caption(f"Note: {siq_quote.error}")
+
+    # Keep existing re-valuation trigger unchanged
     _current_inputs = (
         selected_growth_mode,
         st.session_state.get("custom_growth_rate"),
@@ -1013,6 +1107,8 @@ def render_analyzer() -> None:
         st.session_state.pop("valuation_analysis_res", None)
         if revalue_button:
             st.rerun()
+
+    #---- StockInvestorIQ End
 
     if val is not None:
         with st.expander("How the value Price was calculated"):

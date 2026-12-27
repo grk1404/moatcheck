@@ -60,6 +60,43 @@ def _to_float(val: Any) -> float | None:
     except (TypeError, ValueError):
         return None
 
+def compute_jitta_mos_and_verdict(
+    current_price: float | None,
+    jitta_line_price: float | None,
+    jitta_score: float | None = None,
+    mos_pct: float = 0.50,
+) -> tuple[float | None, str, str, str]:
+    """Return (mos_price, verdict, detail, hex_color) for Jitta."""
+    if jitta_line_price is None or jitta_line_price <= 0:
+        return None, "N/A", "No Jitta Line price", "#94a3b8"
+
+    mos_price = round(jitta_line_price * (1.0 - mos_pct), 2)
+    if not current_price or current_price <= 0:
+        return mos_price, "N/A", "No current price", "#94a3b8"
+
+    pct_vs_line = ((current_price - jitta_line_price) / jitta_line_price) * 100.0
+    score_note = f" · Score {jitta_score:.2f}" if jitta_score is not None else ""
+
+    if current_price <= mos_price:
+        return (
+            mos_price,
+            "BARGAIN BUY",
+            f"Below MOS (${mos_price:.2f}) & {abs(pct_vs_line):.1f}% below Line{score_note}",
+            "#4ade80",
+        )
+    if current_price < jitta_line_price:
+        return (
+            mos_price,
+            "WATCH",
+            f"Between MOS and Line ({abs(pct_vs_line):.1f}% below Line){score_note}",
+            "#fbbf24",
+        )
+    return (
+        mos_price,
+        "OVERVALUED",
+        f"{abs(pct_vs_line):.1f}% above Jitta Line{score_note}",
+        "#f87171",
+    )
 
 def compute_jitta_valuation(
     jitta_price: float | None,
