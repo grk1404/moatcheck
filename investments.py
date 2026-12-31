@@ -18,9 +18,128 @@ from golden_cross import CrossSignal, scan_crosses
 
 DATA_DIR = Path("data")
 # Look for any of these in priority order; first one that exists wins.
-CSV_CANDIDATES = [
-    DATA_DIR / "fidelity_positions.csv",
+CSV_CANDIDATES = [DATA_DIR / "fidelity_positions.csv",]
+VANGUARD_CANDIDATES = [DATA_DIR / "vanguard_positions.csv",]
+
+STANDARD_COLS = [
+    "Account name",
+    "Broker",
+    "Symbol",
+    "Description",
+    "Quantity",
+    "Last price",
+    "Current value",
+    "Cost basis total",
+    "Today's gain/loss dollar",
+    "Today's gain/loss percent",
+    "Total gain/loss dollar",
+    "Total gain/loss percent",
+    "Investment type",
 ]
+
+
+def _find_fidelity_csv() -> Path | None:
+    for p in CSV_CANDIDATES:
+        if p.exists():
+            return p
+    if DATA_DIR.exists():
+        matches = sorted(DATA_DIR.glob("Fidelity*.csv"), key=lambda p: p.stat().st_mtime)
+        if matches:
+            return matches[-1]
+    return None
+
+
+def _find_vanguard_csv() -> Path | None:
+    for p in VANGUARD_CANDIDATES:
+        if p.exists():
+            return p
+    if DATA_DIR.exists():
+        matches = sorted(DATA_DIR.glob("*vanguard*.csv"), key=lambda p: p.stat().st_mtime)
+        if matches:
+            return matches[-1]
+    return None
+
+
+def _parse_num_series(series: pd.Series) -> pd.Series:
+    s = (
+        series.astype(str)
+        .str.strip()
+        .str.replace(r"[$,%+]", "", regex=True)
+        .str.replace(r"^\((.*)\)$", r"-\1", regex=True)
+        .replace({"": None, "--": None, "—": None, "n/a": None, "N/A": None, "Cash": None})
+    )
+    return pd.to_numeric(s, errors="coerce")
+
+
+def _normalize_fidelity_df(raw: pd.DataFrame) -> pd.DataFrame:
+    df = raw.copy()
+    df["Broker"] = "Fidelity"
+    if "Account name" not in df.columns:
+        df["Account name"] = "Fidelity"
+    if "Description" not in df.columns:
+        df["Description"] = df.get("Symbol", "")
+    for col in STANDARD_COLS:
+        if col not in df.columns:
+            df[col] = None
+    return df
+
+
+def _parse_vanguard_csv(path: Path) -> pd.DataFrame:
+    df = pd.read_csv(
+        path,
+        dtype=str,
+        keep_default_na=False,
+        skipinitialspace=True,
+        engine="python",
+        on_bad_lines="skip",
+        index_col=False,
+    )
+    df.columns = [c.lstrip("\ufeff").strip() for c in df.columns]
+    df = df.loc[:, ~df.columns.str.startswith("Unnamed")]
+    df = df[df["Symbol"].astype(str).str.strip() != ""]
+
+    price_col = next((c for c in df.columns if "Current price" in c), None)
+    chg_col = next((c for c in df.columns if "Last price change" in c), None)
+
+    qty = _parse_num_series(df.get("Quantity", pd.Series(dtype=str)))
+    value = _parse_num_series(df.get("Current balance", pd.Series(dtype=str)))
+    last_px = _parse_num_series(df[price_col]) if price_col else pd.Series(index=df.index, dtype=float)
+    total_gl = _parse_num_series(df.get("Total unrealized gain/loss ($)", pd.Series(dtype=str)))
+    raw_basis = _parse_num_series(df.get("Cost basis total", pd.Series(dtype=str)))
+
+    chg_dollar = pd.Series(index=df.index, dtype=float)
+    chg_pct = pd.Series(index=df.index, dtype=float)
+    if chg_col:
+        raw_chg = df[chg_col].astype(str)
+        chg_dollar = _parse_num_series(raw_chg.str.extract(r"([+-]?\$?[0-9,.]+)")[0])
+        chg_pct = pd.to_numeric(raw_chg.str.extract(r"\(([+-]?[0-9,.]+)%\)")[0], errors="coerce")
+
+    today_gl = qty * chg_dollar
+    # Vanguard sometimes puts $1.00 on money-market sweeps; derive basis from balance - unrealized gain when available.
+    basis = raw_basis.copy()
+    has_gl = value.notna() & total_gl.notna()
+    basis = basis.where(~has_gl, value - total_gl)
+
+    total_gl_pct = pd.Series(index=df.index, dtype=float)
+    valid_basis = basis.notna() & (basis > 0) & total_gl.notna()
+    total_gl_pct[valid_basis] = (total_gl[valid_basis] / basis[valid_basis]) * 100.0
+
+    out = pd.DataFrame({
+        "Account name": "Vanguard",
+        "Broker": "Vanguard",
+        "Symbol": df["Symbol"].astype(str).str.strip().str.upper(),
+        "Description": df.get("Name", df["Symbol"]).astype(str).str.strip(),
+        "Quantity": qty,
+        "Last price": last_px,
+        "Current value": value,
+        "Cost basis total": basis,
+        "Today's gain/loss dollar": today_gl,
+        "Today's gain/loss percent": chg_pct,
+        "Total gain/loss dollar": total_gl,
+        "Total gain/loss percent": total_gl_pct,
+        "Investment type": df.get("Investment type", "").astype(str).str.strip(),
+    })
+    return out
 
 @st.cache_data(ttl=900, show_spinner=False)
 def _cached_scan_crosses(
@@ -1184,6 +1303,106 @@ def _years_since(date_str: str | None) -> float | None:
     except Exception:
         return None
 
+def _broker_summary_card(
+    title: str,
+    df: pd.DataFrame | None,
+    live_info: dict | None,
+    path: Path | None,
+    total_portfolio_value: float = 0.0,
+) -> None:
+    if df is None or df.empty:
+        with st.container(border=True):
+            st.markdown(f"#### {title}")
+            st.info(f"No `{title.lower()}_positions.csv` loaded.")
+        return
+
+    equities = df[df["_value"] > 0]
+    total_val = float(equities["_value"].sum())
+    total_basis = float(equities["_basis"].sum())
+    gain = total_val - total_basis
+    gain_pct = (gain / total_basis * 100.0) if total_basis > 0 else 0.0
+    today_dlr = (
+        float(equities["Today's gain/loss dollar"].fillna(0.0).sum())
+        if "Today's gain/loss dollar" in equities.columns
+        else 0.0
+    )
+    base_val = total_val - today_dlr
+    today_pct = (today_dlr / base_val * 100.0) if base_val > 0 else 0.0
+    share_pct = (total_val / total_portfolio_value * 100.0) if total_portfolio_value > 0 else 0.0
+
+    gain_color = "#4ade80" if gain >= 0 else "#f87171"
+    gain_bg = "rgba(34, 197, 94, 0.14)" if gain >= 0 else "rgba(239, 68, 68, 0.14)"
+    today_color = "#4ade80" if today_dlr > 0 else ("#f87171" if today_dlr < 0 else "#9aa0a6")
+    today_bg = (
+        "rgba(34, 197, 94, 0.14)"
+        if today_dlr > 0
+        else ("rgba(239, 68, 68, 0.14)" if today_dlr < 0 else "rgba(148, 163, 184, 0.14)")
+    )
+
+    as_of = (live_info or {}).get("as_of")
+    live_cnt = (live_info or {}).get("live", 0)
+    tot_cnt = (live_info or {}).get("total", 0)
+    src_note = f"Live {as_of} ({live_cnt}/{tot_cnt})" if live_cnt else "CSV snapshot"
+    file_note = path.name if path is not None else ""
+
+    st.markdown(
+        f"""
+        <div style="border:1px solid rgba(255,255,255,0.12); border-radius:12px; padding:1rem 1.15rem;
+                    background:rgba(255,255,255,0.02); font-variant-numeric:tabular-nums;">
+            <div style="display:flex; justify-content:space-between; align-items:baseline; margin-bottom:0.45rem;">
+                <span style="font-size:1.15rem; font-weight:700;">{title}</span>
+                <span style="font-size:0.8rem; color:#9aa0a6;">{share_pct:.1f}% of total · {len(equities)} positions</span>
+            </div>
+            <div style="height:4px; border-radius:999px; background:rgba(255,255,255,0.08); overflow:hidden; margin-bottom:0.9rem;">
+                <div style="height:100%; width:{min(share_pct, 100.0):.1f}%; background:#4CAF50;"></div>
+            </div>
+            <div style="display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:0.75rem 1rem;">
+                <div>
+                    <div style="font-size:0.75rem; color:rgba(250,250,250,0.6);">Value</div>
+                    <div style="font-size:1.65rem; font-weight:600; line-height:1.2;">{_fmt_compact(total_val)}</div>
+                </div>
+                <div>
+                    <div style="font-size:0.75rem; color:rgba(250,250,250,0.6);">Cost Basis</div>
+                    <div style="font-size:1.65rem; font-weight:600; line-height:1.2;">{_fmt_compact(total_basis)}</div>
+                </div>
+                <div>
+                    <div style="font-size:0.75rem; color:rgba(250,250,250,0.6);">Lifetime Gain</div>
+                    <div style="font-size:1.25rem; font-weight:600; color:{gain_color}; line-height:1.25;">{_fmt_compact(gain)}</div>
+                    <span style="display:inline-block; margin-top:0.2rem; padding:1px 7px; border-radius:999px;
+                                 font-size:0.72rem; font-weight:600; background:{gain_bg}; color:{gain_color};">
+                        {gain_pct:+.1f}%
+                    </span>
+                </div>
+                <div>
+                    <div style="font-size:0.75rem; color:rgba(250,250,250,0.6);">Today's Change</div>
+                    <div style="font-size:1.25rem; font-weight:600; color:{today_color}; line-height:1.25;">{_fmt_compact(today_dlr)}</div>
+                    <span style="display:inline-block; margin-top:0.2rem; padding:1px 7px; border-radius:999px;
+                                 font-size:0.72rem; font-weight:600; background:{today_bg}; color:{today_color};">
+                        {today_pct:+.2f}%
+                    </span>
+                </div>
+            </div>
+            <div style="margin-top:0.85rem; padding-top:0.55rem; border-top:1px solid rgba(255,255,255,0.07);
+                        font-size:0.74rem; color:#9aa0a6; display:flex; justify-content:space-between;">
+                <code>{file_note}</code>
+                <span>{src_note}</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _render_broker_hero_columns(
+    fid_df: pd.DataFrame | None, fid_info: dict | None, fid_path: Path | None,
+    van_df: pd.DataFrame | None, van_info: dict | None, van_path: Path | None,
+) -> None:
+    col_f, col_v = st.columns(2)
+    total_val = sum(float(d[d["_value"] > 0]["_value"].sum()) for d in (fid_df, van_df) if d is not None and not d.empty)
+    with col_f:
+        _broker_summary_card("Fidelity", fid_df, fid_info, fid_path,total_val)
+    with col_v:
+        _broker_summary_card("Vanguard", van_df, van_info, van_path,total_val)
 
 def _hero_strip(df: pd.DataFrame) -> None:
     equities = df[df["_value"] > 0]
@@ -1509,63 +1728,64 @@ def _concentration_warnings(df: pd.DataFrame) -> None:
 def render_my_investments() -> None:
     st.header("📁 My Investments")
     st.caption(
-        "Read-only view of your Fidelity positions. "
-        "Drop the latest export into `data/fidelity_positions.csv` to refresh."
+        "Combined view of Fidelity and Vanguard holdings. "
+        "Drop exports into `data/fidelity_positions.csv` and `data/vanguard_positions.csv`."
     )
 
-    csv_path = _find_csv()
-    if csv_path is None:
+    fid_path = _find_fidelity_csv()
+    van_path = _find_vanguard_csv()
+
+    if fid_path is None and van_path is None:
         st.warning(
-            "No Fidelity positions CSV found. Export from Fidelity → "
-            "Accounts & Trade → Portfolio → Positions → Download, then save it as "
-            "`data/fidelity_positions.csv`."
+            "No Fidelity or Vanguard positions CSV found in `data/`."
         )
         return
 
-    st.caption(
-        f"Loaded: `{csv_path}` "
-        f"(modified {pd.Timestamp(csv_path.stat().st_mtime, unit='s'):%Y-%m-%d %H:%M})"
-    )
+    frames: list[pd.DataFrame] = []
+    fid_df = fid_info = None
+    van_df = van_info = None
 
-    try:
-        raw = _parse_fidelity_csv(csv_path)
-    except Exception as e:
-        st.error(f"Could not parse CSV: {e}")
+    if fid_path is not None:
+        try:
+            fid_raw = _normalize_fidelity_df(_parse_fidelity_csv(fid_path))
+            fid_live, fid_info = apply_live_prices(fid_raw)
+            fid_df = _derive(fid_live)
+            frames.append(fid_df)
+        except Exception as e:
+            st.error(f"Fidelity CSV error: {e}")
+
+    if van_path is not None:
+        try:
+            van_raw = _parse_vanguard_csv(van_path)
+            van_live, van_info = apply_live_prices(van_raw)
+            van_df = _derive(van_live)
+            frames.append(van_df)
+        except Exception as e:
+            st.error(f"Vanguard CSV error: {e}")
+
+    if not frames:
+        st.warning("Both CSVs parsed to zero rows.")
         return
 
-    if raw.empty:
-        st.warning("CSV parsed to zero rows.")
-        return
-    try:
-        raw_live, live_info = apply_live_prices(raw)
-    except Exception as e:                    # never let a price problem blank the page
-        raw_live, live_info = raw, {"live": 0, "total": 0, "as_of": None, "csv_value": None, "live_value": None, "error": str(e)}
-    df = _derive(raw_live)
+    # 2-column broker hero strip
+    _render_broker_hero_columns(fid_df, fid_info, fid_path, van_df, van_info, van_path)
 
-    if live_info.get("live"):
-        diff = (live_info["live_value"] or 0) - (live_info["csv_value"] or 0)
-        st.caption(
-            f"💲 Live prices as of **{live_info['as_of']}** close for {live_info['live']} of {live_info['total']} holdings "
-            f"(cash and unpriced rows keep their CSV values). The export itself shows ${live_info['csv_value']:,.0f}; "
-            f"live value is ${live_info['live_value']:,.0f} ({diff:+,.0f}). Cost basis comes from the CSV."
-        )
-    else:
-        st.warning(
-            "⚠️ Could not get live prices; showing the CSV values from the export "
-            "(Portfolio Value, Today's Change and returns will not follow the market until prices load)."
-        )
+    # Integrated portfolio across both brokers
+    df = pd.concat(frames, ignore_index=True)
+    # Recompute portfolio-wide weights and concentration buckets across combined holdings
+    df = _derive(df)
 
-    _hero_strip(df)                 # Hero Strip
-    _render_52w_alert(df)           # 52-week high stock alerts    
-    _render_top_movers(df)          # Top Movers
-    if "Symbol" in df.columns:      # Golden Cross & Death Cross alerts
+    st.divider()
+    _hero_strip(df)                 # Combined Hero Strip + Performance (ROR / CAGRs)
+    _render_52w_alert(df)           # 52-week high stock alerts
+    _render_top_movers(df)          # Top Movers (already aggregates across accounts)
+    if "Symbol" in df.columns:
         _render_sma_cross_alerts(df["Symbol"].tolist(), lookback_days=10)
-    
-    # Fetch cached signals early so we can use them for the Bargain Buys list
+
     with st.spinner("Loading valuations..."):
         signals = _load_or_build_signals(df)
-        
-    _render_bargain_buys(df, signals)  # <-- NEW: Bargain Buys list
+
+    _render_bargain_buys(df, signals)
     st.divider()
 
     c1, c2 = st.columns([1, 4])
@@ -1575,7 +1795,7 @@ def render_my_investments() -> None:
             st.rerun()
     with c2:
         st.caption(
-            "Refresh recomputes growth + valuations for every position. "
+            "Refresh recomputes growth + valuations for every position across Fidelity & Vanguard. "
             "First run takes 1–3 minutes; results are cached."
         )
 

@@ -25,7 +25,8 @@ from moatcheck.intrinsic import MethodResult
 
 from moatcheck.ml_features import compute_ml_features, predict_beat_sp500_prob, ml_score_band
 from jitta_client import compute_jitta_valuation, fetch_jitta_live, JittaLiveQuote, compute_jitta_mos_and_verdict
-from stockinvestoriq_client import StockInvestorIQQuote, fetch_stockinvestoriq_live, compute_siq_dcf_value_price, _format_reverse_dcf_note, compute_siq_mos_and_verdict
+from stockinvestoriq_client import StockInvestorIQQuote, fetch_stockinvestoriq_live, compute_siq_dcf_value_price, _format_reverse_dcf_note, compute_siq_mos_and_verdict, compute_siq_dcf_value_price, _solve_implied_fcf_growth
+from typing import Any
 
 warnings.filterwarnings('ignore')
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
@@ -36,6 +37,58 @@ _COLOR_HEX = {
 }
 
 _COMMON_TICKER_FIXES = {"APPL": "AAPL", "GOOL": "GOOG", "MSFTT": "MSFT", "AMZNN": "AMZN"}
+
+_SIQ_DEFAULT_DCF: dict[str, Any] = {
+    "cf0": 0.0,
+    "g": 10.0,
+    "r": 12.0,
+    "exit_mult": 39.5,
+    "years": 10,
+}
+
+def _normalize_verdict_label(verdict: str | None) -> str:
+    if not verdict:
+        return "Unknown"
+    v = verdict.strip().upper()
+    if v == "AVOID":
+        return "OVERVALUED"
+    if v == "BUY":
+        return "BARGAIN BUY"
+    return verdict
+
+def _resolve_siq_dcf_config(
+    ticker: str,
+    siq_quote: StockInvestorIQQuote,
+    siq_dcf_params: dict[str, dict[str, Any]],
+    siq_manual_dcf_tickers: set[str],
+) -> dict[str, Any]:
+    """Merge defaults, scraped SIQ assumptions, and per-ticker session edits."""
+    cfg = dict(_SIQ_DEFAULT_DCF)
+    scraped = getattr(siq_quote, "dcf_assumptions", None) or {}
+
+    # 1. Apply live Playwright assumptions first (never let hardcoded 12.5% override scraped r)
+    for key in ("cf0", "g", "r", "exit_mult", "years"):
+        val = scraped.get(key)
+        if val is not None:
+            cfg[key] = int(val) if key == "years" else float(val)
+
+    # 2. Apply session params:
+    #    - If user explicitly clicked "Apply DCF", honor all their fields.
+    #    - Otherwise, only fill missing/zero fields from cached session params.
+    session_cfg = siq_dcf_params.get(ticker) or {}
+    if ticker in siq_manual_dcf_tickers:
+        for key in ("cf0", "g", "r", "exit_mult", "years"):
+            if key in session_cfg and session_cfg[key] is not None:
+                cfg[key] = int(session_cfg[key]) if key == "years" else float(session_cfg[key])
+    else:
+        for key in ("cf0", "g", "r", "exit_mult", "years"):
+            if scraped.get(key) is not None:
+                cfg[key] = int(scraped[key]) if key == "years" else float(scraped[key])
+            elif session_cfg.get(key) is not None:
+                cfg[key] = int(session_cfg[key]) if key == "years" else float(session_cfg[key])
+
+    cfg["years"] = 5 if int(cfg.get("years", 10)) == 5 else 10
+    return cfg
 
 def _derive_starting_cf_per_share(fin) -> float | None:
     """Best-effort FCF/share fallback from `fin` if present."""
@@ -164,7 +217,7 @@ def _verdict_price(current: float | None, mos: float | None, value: float | None
     if current <= mos * 0.5: return ("BARGAIN BUY", f"{(mos - current) / mos * 100:.0f}% below MOS Buy Price — rare deep discount", "bargain")
     if current <= mos: return ("BUY", f"{(mos - current) / mos * 100:.0f}% below MOS Buy Price", "green")
     if current <= value: return ("WATCH", f"between MOS and Intrinsic Value ({(value - current) / value * 100:.0f}% below Intrinsic)", "orange")
-    return ("AVOID", f"above Intrinsic Value by {(current - value) / value * 100:.0f}%", "red")
+    return ("OVERVALUED", f"above Intrinsic Value by {(current - value) / value * 100:.0f}%", "red")
 
 def render_etf_dashboard(symbol: str, yft) -> None:
     try: info = yft.info or {}
@@ -343,18 +396,7 @@ def render_analyzer() -> None:
                 if clear_yfinance_cache(symbol):
                     st.cache_data.clear()
                     st.rerun()
-            return
-
-    if siq_effective_value_price is None:
-                print(
-                    f"[SIQ] {fin.ticker} | NO value price | "
-                    f"quote_val={siq_quote.value_price} | "
-                    f"dcf_val={siq_computed_dcf} | "
-                    f"cf0={siq_dcf_cfg.get('cf0')} | "
-                    f"source={siq_quote.source} | "
-                    f"error={siq_quote.error!r} | "
-                    f"scores=({siq_quote.value_score}, {siq_quote.quality_score})"
-                )
+            return 
     st.subheader(f"{fin.company_name} ({fin.ticker})")
     
     if fin.company_summary or fin.company_sector or fin.company_industry or fin.company_country:
@@ -536,6 +578,7 @@ def render_analyzer() -> None:
         "BUY": "Current price is below the Margin of Safety (MOS) Buy Price...",
         "WATCH": "Current price is between the MOS Buy Price and the Intrinsic Value...",
         "AVOID": "AVOID here doesn't mean the stock is a bad buy...",
+        "OVERVALUED": "Current price is at or above Intrinsic Value (OVERVALUED).",
         "Unknown": "Not enough data to compute a verdict.",
     }
     _ANALYST_STYLE = {"strong_buy": ("STRONG BUY", "bargain"), "buy": ("BUY", "green"), "outperform": ("BUY", "green"), "hold": ("HOLD", "orange"), "underperform": ("SELL", "red"), "sell": ("SELL", "red"), "strong_sell": ("STRONG SELL", "red")}
@@ -572,6 +615,7 @@ def render_analyzer() -> None:
         col.markdown(f'<div style="color: rgba(250,250,250,0.6); font-size: 0.875rem;">Analyst Rating</div><div style="font-size: 2.0rem; font-weight: 400; line-height: 1.2; color: {color_hex};">{label}</div><div style="font-size: 0.72rem; color: #9aa0a6; line-height: 1.3; margin-top: 0.2rem;">{detail}</div>', unsafe_allow_html=True)
 
     def _render_verdict_cell(col, verdict: str, detail: str, color: str) -> None:
+        verdict = _normalize_verdict_label(verdict)
         tip_raw = _VERDICT_TOOLTIPS.get(verdict, _VERDICT_TOOLTIPS["Unknown"])
         tip = tip_raw.replace('"', "&quot;")
         _resolved_color = (
@@ -849,9 +893,6 @@ def render_analyzer() -> None:
                 "<div style='font-size: 0.85rem; color: #9aa0a6; margin-bottom: 0.25rem;'>Growth source & custom options</div>",
                 unsafe_allow_html=True,
             )
-            
-            st.markdown("<div style='font-size: 0.85rem; color: #9aa0a6; margin-bottom: 0.25rem;'>Growth source & custom options</div>", unsafe_allow_html=True)
-
             selected_growth_mode = st.radio(
                 "Growth source",
                 options=mode_options,
@@ -975,6 +1016,85 @@ def render_analyzer() -> None:
     # ============================================================
     # COLUMN 3: StockInvestorIQ
     # ============================================================
+    # --- INSERT RIGHT HERE (immediately before `with col_siq:`) ---
+    siq_manual_dcf_tickers: set[str] = st.session_state.setdefault("siq_manual_dcf_tickers", set())
+    last_good_siq = st.session_state.setdefault("siq_last_good_quotes", {})
+
+    if getattr(siq_quote, "source", None) != "unavailable" and getattr(siq_quote, "dcf_assumptions", None):
+        last_good_siq[fin.ticker] = siq_quote
+    elif getattr(siq_quote, "source", None) == "unavailable" and fin.ticker in last_good_siq:
+        siq_quote = last_good_siq[fin.ticker]
+
+    print(
+        "[SIQ-RAW]",
+        fin.ticker,
+        getattr(siq_quote, "source", None),
+        getattr(siq_quote, "dcf_assumptions", None),
+        getattr(siq_quote, "error", None),
+    )
+    siq_dcf_cfg = _resolve_siq_dcf_config(
+        ticker=fin.ticker,
+        siq_quote=siq_quote,
+        siq_dcf_params=siq_dcf_params,
+        siq_manual_dcf_tickers=siq_manual_dcf_tickers,
+    )
+
+    curr_price = getattr(fin, "current_price", None)
+    scraped_assumptions = getattr(siq_quote, "dcf_assumptions", None) or {}
+
+    if fin.ticker not in siq_manual_dcf_tickers:
+        if scraped_assumptions:
+            siq_dcf_params[fin.ticker] = dict(siq_dcf_cfg)
+        else:
+            # No scraped DCF fields for this ticker; keep any existing session entry,
+            # or clear stale auto-seeded entries if needed.
+            siq_dcf_params.setdefault(fin.ticker, dict(siq_dcf_cfg))
+
+    if st.session_state.get("debug_siq") or fin.ticker == "TGLS":
+        print(
+            f"[SIQ:{fin.ticker}] manual={fin.ticker in siq_manual_dcf_tickers} "
+            f"scraped={scraped_assumptions} resolved={siq_dcf_cfg}"
+        )
+
+    siq_implied_g = _solve_implied_fcf_growth(
+        current_price=curr_price,
+        cf0=siq_dcf_cfg["cf0"] if siq_dcf_cfg["cf0"] > 0 else None,
+        r_pct=float(siq_dcf_cfg["r"]),
+        years=int(siq_dcf_cfg["years"]),
+        exit_mult=float(siq_dcf_cfg["exit_mult"]),
+    )
+    if siq_implied_g is None and scraped_assumptions.get("g") is not None:
+        siq_implied_g = float(scraped_assumptions["g"])
+
+    siq_override = siq_overrides.get(fin.ticker)
+    scraped_base = getattr(siq_quote, "base_price", None)
+    scraped_val = scraped_base if scraped_base is not None else getattr(siq_quote, "value_price", None)
+
+    if siq_override and siq_override.value_price is not None:
+        siq_effective_value_price = siq_override.value_price
+        siq_value_source = "manual_session"
+    elif scraped_val is not None:
+        siq_effective_value_price = float(scraped_val)
+        siq_value_source = "siq_standard_dcf" if scraped_base is not None else "live_quote"
+    elif fin.ticker in siq_manual_dcf_tickers and float(siq_dcf_cfg.get("cf0") or 0.0) > 0:
+        siq_effective_value_price = compute_siq_dcf_value_price(
+            starting_cf_per_share=float(siq_dcf_cfg["cf0"]),
+            growth_rate_pct=float(siq_dcf_cfg["g"]),
+            discount_rate_pct=float(siq_dcf_cfg["r"]),
+            exit_multiple=float(siq_dcf_cfg["exit_mult"]),
+            years=int(siq_dcf_cfg["years"]),
+        )
+        siq_value_source = "dcf_calc"
+    else:
+        siq_effective_value_price = None
+        siq_value_source = "reverse_dcf_only"
+
+    if st.session_state.get("debug_siq"):
+        print(
+            f"[SIQ:{fin.ticker}] scraped={scraped_assumptions} cfg={siq_dcf_cfg} "
+            f"implied_g={siq_implied_g} val={siq_effective_value_price} src={siq_value_source}"
+        )    
+    
     with col_siq:
         with st.container(border=True):
             st.markdown("#### StockInvestorIQ")
@@ -1031,6 +1151,7 @@ def render_analyzer() -> None:
 
             st.divider()
             st.markdown(f"[Open StockInvestorIQ]({siq_quote.url})")
+            
             with st.popover("SIQ DCF / override (session)", use_container_width=True):
                 cf0_in = st.number_input("Starting FCF / share", min_value=0.0, value=float(siq_dcf_cfg["cf0"]), step=0.1, key=f"siq_cf0_{fin.ticker}")
                 g_in = st.number_input("Growth rate g (%)", value=float(siq_dcf_cfg["g"]), step=0.5, key=f"siq_g_{fin.ticker}")
@@ -1040,19 +1161,31 @@ def render_analyzer() -> None:
 
                 c_apply, c_reset = st.columns(2)
                 if c_apply.button("Apply DCF", key=f"siq_dcf_apply_{fin.ticker}"):
-                    siq_dcf_params[fin.ticker] = {"cf0": cf0_in, "g": g_in, "r": r_in, "exit_mult": m_in, "years": int(y_in)}
+                    siq_dcf_params[fin.ticker] = {
+                        "cf0": cf0_in,
+                        "g": g_in,
+                        "r": r_in,
+                        "exit_mult": m_in,
+                        "years": int(y_in),
+                    }
+                    siq_manual_dcf_tickers.add(fin.ticker)
                     siq_overrides.pop(fin.ticker, None)
                     st.rerun()
                 if c_reset.button("Reset", key=f"siq_dcf_reset_{fin.ticker}"):
                     siq_dcf_params.pop(fin.ticker, None)
+                    siq_manual_dcf_tickers.discard(fin.ticker)
                     siq_overrides.pop(fin.ticker, None)
                     st.rerun()
 
                 st.divider()
+                override_default = (
+                    float(siq_override.value_price)
+                    if siq_override and siq_override.value_price is not None
+                    else 0.0)
                 m_val = st.number_input(
                     "Hard Value Price override",
                     min_value=0.0,
-                    value=float(siq_quote.value_price or 0.0) if siq_quote.source == "manual_session" else 0.0,
+                    value=override_default,
                     step=0.01,
                     key=f"siq_val_{fin.ticker}",
                 )
@@ -1067,6 +1200,7 @@ def render_analyzer() -> None:
                     )
                     st.rerun()
 
+            # --- REPLACE EXISTING siq_value_source / caption BLOCK WITH THIS ---
             if siq_value_source == "dcf_calc":
                 _n = int(siq_dcf_cfg["years"])
                 _cf0 = float(siq_dcf_cfg["cf0"])
@@ -1078,20 +1212,59 @@ def render_analyzer() -> None:
                     f"Formula: Σ CF_t/(1+r)^t + (M·CF_{_n})/(1+r)^{_n} "
                     f"[CF₀={_cf0:.2f}] · Live ({siq_quote.source})"
                 )
-                reverse_dcf_note = _format_reverse_dcf_note(
-                    ticker=fin.ticker,
-                    current_price=curr_price,
-                    cf0=siq_dcf_cfg.get("cf0"),
-                    r_pct=float(siq_dcf_cfg.get("r", 12.5)),
-                    years=int(siq_dcf_cfg.get("years", 10)),
-                    exit_mult=float(siq_dcf_cfg.get("exit_mult", 39.5)),
+                st.caption(
+                    _format_reverse_dcf_note(
+                        ticker=fin.ticker,
+                        current_price=curr_price,
+                        cf0=_cf0 if _cf0 > 0 else None,
+                        r_pct=_r,
+                        years=_n,
+                        exit_mult=_m,
+                    )
                 )
-                st.caption(reverse_dcf_note)
+            elif siq_value_source == "reverse_dcf_only":
+                implied_str = f"{siq_implied_g:.1f}%" if siq_implied_g is not None else "n/a"
+                st.caption(
+                    f"Market-implied FCF growth: {implied_str} "
+                    f"(CF₀=${siq_dcf_cfg['cf0']:.2f}, r={siq_dcf_cfg['r']:.1f}%, "
+                    f"{int(siq_dcf_cfg['years'])}y, {siq_dcf_cfg['exit_mult']:.1f}x) · Live ({siq_quote.source})"
+                )
+                st.caption(
+                    _format_reverse_dcf_note(
+                        ticker=fin.ticker,
+                        current_price=curr_price,
+                        cf0=siq_dcf_cfg["cf0"] if siq_dcf_cfg["cf0"] > 0 else None,
+                        r_pct=float(siq_dcf_cfg["r"]),
+                        years=int(siq_dcf_cfg["years"]),
+                        exit_mult=float(siq_dcf_cfg["exit_mult"]),
+                    )
+                )
             elif siq_value_source == "manual_session":
                 st.caption(f"Manual session override · Live ({siq_quote.source})")
+            elif siq_value_source in ("siq_standard_dcf", "live_quote"):
+                scenarios_txt = ""
+                if any(x is not None for x in (siq_quote.bear_price, siq_quote.base_price, siq_quote.bull_price)):
+                    scenarios_txt = (
+                        f" · Bear/Base/Bull: "
+                        f"{siq_quote.bear_price or '—'}/"
+                        f"{siq_quote.base_price or '—'}/"
+                        f"{siq_quote.bull_price or '—'}"
+                    )
+                label = "SIQ Standard DCF" if siq_value_source == "siq_standard_dcf" else "SIQ live quote"
+                st.caption(f"{label}{scenarios_txt} · Live ({siq_quote.source})")
             elif siq_quote.source == "unavailable" and siq_quote.error not in (None, "spa_shell_only", "playwright_not_installed"):
                 st.caption(f"Note: {siq_quote.error}")
 
+    if siq_effective_value_price is None:
+        print(
+            f"[SIQ] {fin.ticker} | NO value price | "
+            f"quote_val={siq_quote.value_price} | "
+            f"base_price={scraped_base} | "
+            f"cf0={siq_dcf_cfg.get('cf0')} | "
+            f"source={siq_quote.source} | "
+            f"error={siq_quote.error!r} | "
+            f"scores=({siq_quote.value_score}, {siq_quote.quality_score})")
+        
     # Keep existing re-valuation trigger unchanged
     _current_inputs = (
         selected_growth_mode,
@@ -1165,7 +1338,7 @@ def render_analyzer() -> None:
         with d1: st.metric("DCF Fair Value", _fmt_money(_dcf_val.fair_value, fin.exchange, fin.ticker))
         with d2: st.metric("DCF MOS Buy Price", _fmt_money(_dcf_val.mos_price, fin.exchange, fin.ticker))
         with d3: st.metric("DCF Upside", _fmt_pct(_dcf_val.upside_pct) if _dcf_val.upside_pct is not None else "n/a")
-        with d4: st.metric("DCF Verdict", _dcf_val.verdict)
+        with d4: st.metric("DCF Verdict", _normalize_verdict_label(_dcf_val.verdict))
 
     st.markdown("---")
     if current_eps is None or current_eps <= 0:
@@ -1214,21 +1387,22 @@ def render_analyzer() -> None:
     if not val_res["details"]: st.info("No intrinsic-value methods computable.")
     else:
         def _verdict_with_pct(m: MethodResult) -> str:
-            if m.upside_pct is None: return m.verdict
+            lbl = _normalize_verdict_label(m.verdict)
+            if m.upside_pct is None: return lbl
             pct = m.upside_pct * 100
-            if m.verdict == "BUY": return f"{m.verdict} ({pct:+.0f}% below fair)"
-            if m.verdict == "WATCH": return f"{m.verdict} ({pct:+.0f}% vs fair)"
-            if m.verdict == "AVOID": return f"{m.verdict} ({-pct:.0f}% above fair)"
-            return m.verdict
+            if lbl in ("BUY", "BARGAIN BUY"): return f"{lbl} ({pct:+.0f}% below fair)"
+            if lbl == "WATCH": return f"{lbl} ({pct:+.0f}% vs fair)"
+            if lbl in ("AVOID", "OVERVALUED"): return f"{lbl} ({-pct:.0f}% above fair)"
+            return lbl
 
         methods_rows = [{"Method": name, "Fair Value": _fmt_money(getattr(m, "fair_value", getattr(m, "value_price", None)), fin.exchange, fin.ticker), "MOS Buy": _fmt_money(m.mos_price, fin.exchange, fin.ticker), "Upside vs Current": _fmt_pct(m.upside_pct), "Verdict": _verdict_with_pct(m)} for name, m in val_res["details"].items()]
         methods_df = pd.DataFrame(methods_rows)
         
         def _style_row(row):
             v = row["Verdict"]
-            if v.startswith("BUY"): return ["background-color: #1e4620; color: #b6f0b6;"] * len(row)
+            if v.startswith(("BUY", "BARGAIN BUY")): return ["background-color: #1e4620; color: #b6f0b6;"] * len(row)
             if v.startswith("WATCH"): return ["background-color: #4a3a1e; color: #f0d8a6;"] * len(row)
-            if v.startswith("AVOID"): return ["background-color: #4b1e1e; color: #f0b6b6;"] * len(row)
+            if v.startswith(("AVOID", "OVERVALUED")): return ["background-color: #4b1e1e; color: #f0b6b6;"] * len(row)
             return [""] * len(row)
 
         st.dataframe(methods_df.style.apply(_style_row, axis=1), width="stretch", hide_index=True)
@@ -1240,11 +1414,11 @@ def render_analyzer() -> None:
         
         buys = sum(1 for m in val_res["details"].values() if m.verdict == "BUY")
         watches = sum(1 for m in val_res["details"].values() if m.verdict == "WATCH")
-        avoids = sum(1 for m in val_res["details"].values() if m.verdict == "AVOID")
+        avoids = sum(1 for m in val_res["details"].values() if _normalize_verdict_label(m.verdict) == "OVERVALUED")
         total = buys + watches + avoids
         if total:
             if buys >= total / 2: st.success(f"Consensus: **BUY** ({buys}/{total} methods say below MOS)")
-            elif avoids >= total / 2: st.error(f"Consensus: **AVOID** ({avoids}/{total} methods say above fair value)")
+            elif avoids >= total / 2: st.error(f"Consensus: **OVERVALUED** ({avoids}/{total} methods say above fair value)")
             else: st.warning(f"Consensus: **WATCH** ({buys} buy / {watches} watch / {avoids} avoid)")
 
         with st.expander("Per-method assumptions"):

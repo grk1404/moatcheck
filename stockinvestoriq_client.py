@@ -5,60 +5,105 @@ import re
 from dataclasses import dataclass, replace
 from html import unescape
 from pathlib import Path
+import os
+from urllib.parse import urlparse
+
+try:
+    import streamlit as st  # type: ignore[import-not-found]
+except Exception:  # pragma: no cover
+    st = None  # type: ignore[assignment]
+
 from typing import Any
 
 STATE_PATH = Path(__file__).resolve().parent / "data" / "siq_state.json"
 
+def parse_siq_dcf_scenarios(page_text: str) -> dict[str, float | None]:
+        text = " ".join((page_text or "").split())
 
-def parse_siq_dcf_assumptions(page_text: str, inputs: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Extract DCF assumptions from SIQ's rendered text/inputs for ADRs and US tickers."""
+        def _grab(pattern: str) -> float | None:
+            m = re.search(pattern, text, re.IGNORECASE)
+            if not m:
+                return None
+            try:
+                return float(m.group(1).replace(",", ""))
+            except ValueError:
+                return None
+
+        return {
+            "bear": _grab(r"PRESET\s+BEAR[^$0-9]{0,80}\$\s*([0-9,]+(?:\.[0-9]{1,2})?)"),
+            "base": _grab(
+                r"(?:PRESET\s+BASE[^$0-9]{0,80}|MODEL\s+VALUE\s+WITH\s+THE\s+APP'?S\s+STARTING\s+NUMBERS[^$0-9]{0,80})\$\s*([0-9,]+(?:\.[0-9]{1,2})?)"
+            ),
+            "bull": _grab(r"PRESET\s+BULL[^$0-9]{0,80}\$\s*([0-9,]+(?:\.[0-9]{1,2})?)"),
+        }
+
+def parse_siq_dcf_assumptions(
+    page_text: str,
+    inputs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract DCF assumptions from SIQ's rendered text and inputs."""
     inputs = inputs or {}
     text = " ".join((page_text or "").split())
     assumptions: dict[str, Any] = {}
 
-    # Starting FCF / share: e.g. "Last 12 months ($0.40/share)"
-    m_cf0 = re.search(
+    # 1. Starting FCF / share (prefer active radio/basis if present)
+    # Starting per-share metric (FCF or Owner's Earnings)
+    cf_patterns = [
         r"Last\s+12\s+months\s*\(\s*\$?\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*share\s*\)",
-        text,
-        re.IGNORECASE,
-    )
-    if m_cf0:
-        assumptions["cf0"] = float(m_cf0.group(1))
+        r"3-year\s+average\s*\(\s*\$?\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*share\s*\)",
+        r"Starting\s+(?:free\s+cash\s+flow|owner'?s\s+earnings)\s+per\s+share[^$0-9]{0,50}\$?\s*([0-9]+(?:\.[0-9]+)?)",
+    ]
+    for pat in cf_patterns:
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            assumptions["cf0"] = float(m.group(1))
+            break
 
-    # Implied / assumed growth rate: e.g. "GROWTH THE PRICE ASSUMES 8.8%" or "grows 8.8% a year"
-    m_g = re.search(
-        r"(?:GROWTH\s+THE\s+PRICE\s+ASSUMES|assumes\s+free\s+cash\s+flow\s+per\s+share\s+grows)\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*%",
-        text,
-        re.IGNORECASE,
-    )
-    if m_g:
-        assumptions["g"] = float(m_g.group(1))
+    # Growth rate: match "GROWTH THE PRICE ASSUMES 31.7%" or "grows 31.7% a year"
+    g_patterns = [
+        r"GROWTH\s+THE\s+PRICE\s+ASSUMES\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*%",
+        r"(?:free\s+cash\s+flow|owner'?s\s+earnings)\s+per\s+share\s+grows\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*%",
+        r"Market\s+implied:\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*%",
+    ]
+    for pat in g_patterns:
+        m = re.search(pat, text, re.IGNORECASE)
+        if m:
+            assumptions["g"] = float(m.group(1))
+            break
 
-    # Discount rate: prefer numeric input if captured, else text
-    if inputs.get("r") is not None:
-        assumptions["r"] = float(inputs["r"])
-    else:
-        m_r = re.search(r"Discount\s+Rate[^0-9\-]*([0-9]+(?:\.[0-9]+)?)", text, re.IGNORECASE)
-        if m_r:
-            assumptions["r"] = float(m_r.group(1))
-
-    # Exit multiple: prefer numeric input, else "Default 5.0x" / "5.0 times"
+    # Exit multiple: match DOM input, "Default 18.6x", or "18.6 times it after"
     if inputs.get("exit_mult") is not None:
         assumptions["exit_mult"] = float(inputs["exit_mult"])
     else:
         m_exit = re.search(
-            r"(?:Default\s*([0-9]+(?:\.[0-9]+)?)\s*x|price\s+of\s+([0-9]+(?:\.[0-9]+)?)\s*times\s+it\s+after)",
+            r"(?:Default\s*([0-9]+(?:\.[0-9]+)?)\s*x|([0-9]+(?:\.[0-9]+)?)\s*times\s+(?:it\s+after|year-10))",
             text,
             re.IGNORECASE,
         )
         if m_exit:
-            val = m_exit.group(1) or m_exit.group(2)
-            assumptions["exit_mult"] = float(val)
+            val = next((g for g in m_exit.groups() if g is not None), None)
+            if val is not None:
+                assumptions["exit_mult"] = float(val)
 
-    # Projection period: 5 or 10 years
-    m_yrs = re.search(r"\b(5|10)\s*years?\b", text, re.IGNORECASE)
+    # 5. Projection period (5 or 10 years)
+    m_yrs = re.search(
+        r"(?:Projection\s+Period|over)\s*(?:a\s+)?(5|10)\s*years?",
+        text,
+        re.IGNORECASE,
+    )
     if m_yrs:
-        assumptions["years"] = int(m_yrs.group(1))
+        assumptions["years"] = int(m_yrs.group(1))    
+
+    # Parse DCF scenarios (bear, base, bull) from the page text
+    scenarios = parse_siq_dcf_scenarios(page_text)
+    assumptions["scenarios"] = scenarios
+    assumptions["bear_price"] = scenarios.get("bear")
+    assumptions["base_price"] = scenarios.get("base")
+    assumptions["bull_price"] = scenarios.get("bull")
+    if scenarios.get("base") is not None:
+        assumptions["value_price"] = scenarios.get("base")
+
+    return assumptions
 
     return assumptions
 
@@ -225,9 +270,13 @@ class StockInvestorIQQuote:
     source: str = "unavailable"  # "live_playwright" | "manual_session" | "unavailable"
     dcf_assumptions: dict[str, Any] | None = None
     error: str | None = None
+    bear_price: float | None = None
+    base_price: float | None = None
+    bull_price: float | None = None
+    dcf_mode: str | None = None
 
 
-def build_stockinvestoriq_url(ticker: str, tab: str = "valuation") -> str:
+def build_stockinvestoriq_url(ticker: str, tab: str = "dcf") -> str:
     sym = ticker.strip().upper()
     return f"https://app.stockinvestoriq.com/?symbol={sym}&tab={tab}"
 
@@ -291,26 +340,127 @@ def _parse_siq_text(text: str, url: str, source: str) -> StockInvestorIQQuote | 
 
 
 def _extract_playwright_siq_payload(page) -> tuple[str, dict[str, Any]]:
-    body_text = page.inner_text("body")
-    raw_inputs: dict[str, Any] = {}
+    # Give SIQ's reverse-DCF calculator time to hydrate before reading text/inputs
+    try:
+        # Wait until Streamlit finishes "Signing in and loading your dashboard..."
+        page.wait_for_function(
+            """() => {
+                const t = document.body ? document.body.innerText : '';
+                return t.includes('Standard DCF') || t.includes('Valuation Calculator') || t.includes('Reverse DCF');
+            }""",
+            timeout=25000,
+        )
+    except Exception:
+        pass
+    page.wait_for_timeout(1000)
 
-    number_inputs = page.locator("input[type='number']")
-    count = number_inputs.count()
-    values: list[float] = []
-    for i in range(count):
-        raw = (number_inputs.nth(i).input_value() or "").strip()
+    for selector in (
+        "label:has-text('Standard DCF')",
+        "button:has-text('Standard DCF')",
+        "[role='radio']:has-text('Standard DCF')",
+    ):
         try:
-            values.append(float(raw))
-        except ValueError:
+            loc = page.locator(selector).first
+            if loc.is_visible(timeout=1500):
+                loc.click()
+                try:
+                    page.wait_for_function(
+                        "() => document.body && document.body.innerText.toUpperCase().includes('PRESET BASE')",
+                        timeout=10000,
+                    )
+                except Exception:
+                    pass
+                page.wait_for_timeout(800)
+                break
+        except Exception:
+            pass    
+    body_text = page.inner_text("body")
+    
+    if st.session_state.get("debug_siq"):
+        import re
+        matches = re.findall(
+            r".{0,60}(?:assumes|discount|exit|earnings|cash flow|years|sign in|log in).{0,60}",
+            " ".join(body_text.split()),
+            flags=re.IGNORECASE,
+        )
+        print("[SIQ-TEXT]", matches[:12])
+
+    dom_data = page.evaluate(
+        """() => {
+            const inputs = [];
+            for (const el of document.querySelectorAll("input, [role='spinbutton']")) {
+                const rawVal = ("value" in el ? el.value : el.textContent) || "";
+                const cleaned = String(rawVal).replace(/[$,%x\\s]/gi, "").trim();
+                const num = Number(cleaned);
+                const sec = el.closest("section, article, form, fieldset, [class*='card'], [class*='dcf']") || el.parentElement;
+                const ctx = (
+                    (el.getAttribute("aria-label") || "") + " " +
+                    (el.name || "") + " " +
+                    (el.id || "") + " " +
+                    (sec ? sec.innerText : "")
+                ).slice(0, 240);
+                inputs.push({ raw: rawVal, num: Number.isFinite(num) ? num : null, ctx });
+            }
+            const checkedRadios = Array.from(document.querySelectorAll("input[type='radio']:checked, [aria-checked='true']"))
+                .map(el => ((el.closest("label") || el.parentElement)?.innerText || "").trim())
+                .filter(Boolean);
+            return { inputs, checkedRadios };
+        }"""
+    ) or {}
+
+    raw_inputs: dict[str, Any] = {}
+    for item in dom_data.get("inputs", []):
+        val = item.get("num")
+        if val is None:
             continue
+        ctx = (item.get("ctx") or "").lower()
+        if ("discount rate" in ctx or "required rate" in ctx) and "r" not in raw_inputs:
+            if 0 < val < 50:
+                raw_inputs["r"] = float(val)
+        elif ("exit price" in ctx or "year-10" in ctx or "exit multiple" in ctx) and "exit_mult" not in raw_inputs:
+            if 0 < val < 200:
+                raw_inputs["exit_mult"] = float(val)
 
-    # On the assumptions card, SIQ renders Discount Rate then Exit Multiple as numeric inputs
-    if len(values) >= 2:
-        raw_inputs["r"] = values[0]
-        raw_inputs["exit_mult"] = values[1]
+    parsed = parse_siq_dcf_assumptions(body_text, raw_inputs)
+    parsed["_debug_radios"] = dom_data.get("checkedRadios", [])[:5]
+    parsed["_debug_input_count"] = len(dom_data.get("inputs", []))
+    return body_text, parsed
 
-    return body_text, parse_siq_dcf_assumptions(body_text, raw_inputs)
+def _load_dotenv_if_present() -> None:
+    if os.getenv("SIQ_COOKIE"):
+        return
+    env_path = Path(__file__).resolve().parent / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                os.environ.setdefault(k, v)
+    except Exception:
+        pass
 
+def _env_siq_cookies(url: str) -> list[dict[str, Any]]:
+    _load_dotenv_if_present()
+    raw = (os.getenv("SIQ_COOKIE") or "").strip()
+    print("[SIQ-ENV]", "cwd=", os.getcwd(), "len=", len(raw), "has_auth=", "siq_auth_cookie" in raw, "has_cf=", "cf_clearance" in raw)
+    if not raw:
+        return []
+    host = urlparse(url).hostname or "app.stockinvestoriq.com"
+    cookies: list[dict[str, Any]] = []
+    for part in raw.split(";"):
+        if "=" not in part:
+            continue
+        name, val = part.split("=", 1)
+        name, val = name.strip(), val.strip()
+        if name:
+            cookies.append({"name": name, "value": val, "domain": host, "path": "/"})
+    return cookies
 
 def _fetch_playwright_live(
     url: str,
@@ -322,44 +472,66 @@ def _fetch_playwright_live(
     except Exception:
         return None, {}, "playwright_not_installed"
 
+    wait_ms = max(int(timeout_ms or 20000), 25000)
+    browser = None
+    context = None
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
-            context = (
-                browser.new_context(storage_state=str(state_path))
-                if state_path.exists()
-                else browser.new_context()
-            )
+            context = browser.new_context()
+
+            env_cookies = _env_siq_cookies(url)
+            if env_cookies:
+                context.add_cookies(env_cookies)
+
+            extra_headers: dict[str, str] = {}
+            token = (os.getenv("SIQ_BEARER_TOKEN") or "").strip()
+            if token:
+                extra_headers["Authorization"] = f"Bearer {token}"
+            if extra_headers:
+                context.set_extra_http_headers(extra_headers)
+
             page = context.new_page()
-            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-            try:
-                page.wait_for_load_state("networkidle", timeout=8000)
-            except Exception:
-                pass
+            page.set_default_timeout(wait_ms)
 
-            body_text = ""
-            for _ in range(6):
-                page.wait_for_timeout(1000)
-                body_text = page.inner_text("body")
-                if "Quality:" in body_text or "Value:" in body_text:
-                    break
+            response = page.goto(url, wait_until="domcontentloaded", timeout=max(wait_ms, 30000))
+            status = response.status if response is not None else None
 
-            if _looks_like_auth_wall(body_text):
-                context.close()
-                browser.close()
-                return None, {}, "auth_required"
-
-            # Now that the page is hydrated, extract both text and DCF inputs
             body_text, dcf_assumptions = _extract_playwright_siq_payload(page)
 
-            if state_path.exists():
-                context.storage_state(path=str(state_path))
+            lower_text = (body_text or "").lower()
+            print(
+                "[SIQ-AUTH-CHK]",
+                "status=", status,
+                "len=", len(body_text or ""),
+                "has_signin=", "sign in" in lower_text,
+                "has_preset_base=", "preset base" in lower_text,
+                "looks_auth_wall=", _looks_like_auth_wall(body_text or ""),)
+            
+            if status in (401, 403) or _looks_like_auth_wall(body_text or ""):
+                print("[SIQ-AUTH-CHK] auth required")
+                return body_text, {}, "auth_required"
 
-            context.close()
-            browser.close()
-        return body_text, dcf_assumptions, None
+            dcf_assumptions.setdefault("dcf_mode", "standard")
+            scenarios = dcf_assumptions.get("scenarios")
+            if isinstance(scenarios, dict):
+                for key in ("bear", "base", "bull"):
+                    if key in scenarios and dcf_assumptions.get(f"{key}_price") is None:
+                        dcf_assumptions[f"{key}_price"] = scenarios.get(key)
+
+            if dcf_assumptions.get("value_price") is None and dcf_assumptions.get("base_price") is not None:
+                dcf_assumptions["value_price"] = dcf_assumptions["base_price"]
+
+            return body_text, dcf_assumptions, None
     except Exception as exc:
         return None, {}, f"{type(exc).__name__}: {exc}"
+    finally:
+        for obj in (context, browser):
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
 
 
 def fetch_stockinvestoriq_live(
@@ -367,30 +539,52 @@ def fetch_stockinvestoriq_live(
     use_playwright_fallback: bool = True,
     state_path: Path = STATE_PATH,
 ) -> StockInvestorIQQuote:
-    url = build_stockinvestoriq_url(ticker, tab="valuation")
+    url = build_stockinvestoriq_url(ticker, tab="dcf")
 
-    if use_playwright_fallback:
-        body_text, dcf_assumptions, err = _fetch_playwright_live(
-            url, state_path=state_path
-        )
-        if body_text:
-            parsed = _parse_siq_text(body_text, url, source="live_playwright")
-            if parsed:
-                return replace(parsed, dcf_assumptions=dcf_assumptions)
+    if not use_playwright_fallback:
         return StockInvestorIQQuote(
             value_price=None,
             mos_price=None,
             url=url,
             source="unavailable",
+            dcf_assumptions=None,
+            error="spa_shell_only",
+        )
+
+    body_text, dcf_assumptions, err = _fetch_playwright_live(url, state_path=state_path)
+    scenarios = (dcf_assumptions or {}).get("scenarios") or {}
+    base_price = _to_float((dcf_assumptions or {}).get("base_price") or scenarios.get("base"))
+    bear_price = _to_float((dcf_assumptions or {}).get("bear_price") or scenarios.get("bear"))
+    bull_price = _to_float((dcf_assumptions or {}).get("bull_price") or scenarios.get("bull"))
+
+    parsed = _parse_siq_text(body_text, url, source="live_playwright") if body_text else None
+    value_price = (parsed.value_price if parsed else None) or base_price
+
+    if parsed or value_price is not None:
+        return StockInvestorIQQuote(
+            value_price=value_price,
+            mos_price=parsed.mos_price if parsed else None,
+            quality_score=parsed.quality_score if parsed else None,
+            value_score=parsed.value_score if parsed else None,
+            url=url,
+            source="live_playwright",
             dcf_assumptions=dcf_assumptions,
-            error=err or "no_valuation_rendered",
+            error=err,
+            bear_price=bear_price,
+            base_price=base_price,
+            bull_price=bull_price,
+            dcf_mode=(dcf_assumptions or {}).get("dcf_mode"),
         )
 
     return StockInvestorIQQuote(
         value_price=None,
         mos_price=None,
+        bear_price=bear_price,
+        base_price=base_price,
+        bull_price=bull_price,
+        dcf_mode=(dcf_assumptions or {}).get("dcf_mode"),
         url=url,
         source="unavailable",
-        dcf_assumptions=None,
-        error="spa_shell_only",
+        dcf_assumptions=dcf_assumptions,
+        error=err or "no_valuation_rendered",
     )
